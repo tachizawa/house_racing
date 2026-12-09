@@ -354,7 +354,7 @@ seqx 10本（1.564）に +0.006 [+0.001, +0.010]、公式（1.549）に +0.020 [
 
 > **スクリプトについて**: この節の実験のうち上乗せが無かったもののスクリプト（`subset_eval.py`・`run_cb_sub.py`・`race_select.py`・`select_profile.py`・
 > `rank_compare.py`・`agree_rule.py`・`meta_rule.py`・`old_venue_rule.py`・`run_mkt.py`・`mkt_eval.py`・`meta_mkt.py`・`ens_eval.py`・`market_mix.py`・
-> `stack_eval.py`・`mc_predict.py`・`wseq_sel.py` ほか23本）は削除した。結果はこの文書に残す。リポジトリに残したのは、選ぶ規則とその検証に要るもの
+> `stack_eval.py`・`mc_predict.py`・`wseq_sel.py` など計23本）は削除した。結果はこの文書に残す。リポジトリに残したのは、選ぶ規則とその検証に要るもの
 > （`select_rule.py`・`old_wf_rule.py`・`cur_wf_rule.py`・`base_wf_rule.py`・`check_2026.py`・`profile_2026.py`・`roi_2026.py`・`market_ceiling.py`・
 > `run_ft.py`・`fwd_predict.py`・`fwd_merge_training.py` と、`wf_chain.ps1`・`wf_chain_preday.ps1`）
 

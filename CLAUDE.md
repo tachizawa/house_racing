@@ -361,7 +361,7 @@ Phase 2（血統モデル）。**2026-10-19 に実データで端から端まで
   - 前向きの検証のデータは `data/_fwd`・`data/_fwd_training`・`data/ml_fwd`・`data/ml/explore/nn_fwd` と、`data/_40y/versions/20261209T031513Z`・
     `data/training/versions/20261209T031542Z_merged`（既存の CURRENT は動かしていない）。`build_table.py`・`build_seq.py` は環境変数 `KEIBA_NN_OUT` などで出力先を変えられる
   - **JV-Link 通常取得の調教データの約3割が完全な重複**（CURRENT `20261122T002314Z` の 11 月分にも。`src/keiba_ml/features/training.py` で除いていない。未修正）
-  - 上乗せが無かった実験のスクリプト（上に名前の出る `run_cb_sub.py`・`old_venue_rule.py`・`run_mkt.py`・`market_mix.py` ほか23本）は削除した。
+  - 上乗せが無かった実験のスクリプト（上に名前の出る `run_cb_sub.py`・`old_venue_rule.py`・`run_mkt.py`・`market_mix.py` など計23本）は削除した。
     結果は `docs/ml/nn_results_20261120.md` に残す。`nnlib.py` の損失 `pl+bce+mkt` は `run_mkt.py` 用で、今は使われない
 - **距離適性モデル（2026-10-20、`--model distance`）** は「今回の距離がその馬に合うか」だけを見る。
   **強さの水準は特徴量に入れない**（強さだけが違う2頭は本人の特徴量が完全に一致する。
