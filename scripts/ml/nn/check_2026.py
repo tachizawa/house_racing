@@ -2,6 +2,7 @@
 
 期間: 2026-01-04〜10-18（ft_final の 2026）＋ 10-24〜11-01（late、結果のある116R）＋ 11-02〜12-06（前向き、nn_fwd の表）。
 規則: select_rule.json の T（約12%）と、目標 2.10 の T（約5%。wf2019〜2023 で決めた副の閾値）。馬体重あり・前日条件の両方。
+閾値は select_rule.thresholds() から取る（ここに値を書き写さない）。
 
   python scripts/ml/nn/check_2026.py
 """
@@ -17,7 +18,23 @@ import select_rule as S  # noqa: E402
 
 NN = L.TABLE
 FWD = L.TABLE.parent / "nn_fwd"
-RULES = {"馬体重あり": ("ft", 1.7852659225463867, 1.9563), "前日条件": ("ftp", 1.7937591075897217, 1.9683)}
+RULES = {"馬体重あり": ("ft", "wf"), "前日条件": ("ftp", "wfp")}   # 予測の run の接頭辞, 閾値を決めた wf の系列
+
+
+def rule(label: str) -> tuple[str, float, float]:
+    """(run の接頭辞, 約12% の T, 約5% の T)。"""
+    pre, wf = RULES[label]
+    th = S.thresholds(wf)
+    return pre, th[2.0], th[2.10]
+
+
+def load_2026(pre: str) -> pd.DataFrame:
+    """2026年の3期間（01-04〜10-18 / 10-24〜11-01 / 11-02〜12-06）。期間が重なっていれば止まる。"""
+    d = pd.concat([load(NN, f"runs/{pre}_final/seed[0-2]_global_2026").assign(part="01-04〜10-18"),
+                   load(NN, f"runs/{pre}_final/seed[0-2]_global_late").assign(part="10-24〜11-01"),
+                   load(FWD, f"runs/fwd_{pre}_final/seed[0-2]_global_fwd").assign(part="11-02〜12-06")])
+    assert not d.index.duplicated().any(), "期間が重なっている"
+    return d
 
 
 def load(table, pattern):
@@ -40,12 +57,9 @@ def line(name, s):
 
 
 def main():
-    for label, (pre, t12, t5) in RULES.items():
-        parts = [load(NN, f"runs/{pre}_final/seed[0-2]_global_2026").assign(part="01-04〜10-18"),
-                 load(NN, f"runs/{pre}_final/seed[0-2]_global_late").assign(part="10-24〜11-01"),
-                 load(FWD, f"runs/fwd_{pre}_final/seed[0-2]_global_fwd").assign(part="11-02〜12-06")]
-        d = pd.concat(parts)
-        assert not d.index.duplicated().any(), "期間が重なっている"
+    for label in RULES:
+        pre, t12, t5 = rule(label)
+        d = load_2026(pre)
         print(f"== {label}（種{int(d['n_seeds'].iloc[0])}本）2026年 {d['date'].min():%m-%d}〜{d['date'].max():%m-%d}")
         print(line("全レース", d))
         for p, g in d.groupby("part", sort=False):

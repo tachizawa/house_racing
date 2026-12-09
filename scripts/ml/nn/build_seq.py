@@ -8,7 +8,9 @@
 検査: 無作為の日 D について、D より後の行を捨て D の結果を消した入力で作り直し、D の行の系列が
 一致することを確かめる（--check）。
 
-出力 data/ml/explore/nn/seq.npy（float16 [N, K, D]）と seq_meta.json。
+出力 data/ml/explore/nn/<NAME>.npy（float16 [N, K, D]）と <NAME>_meta.json。NAME の既定は seq2（馬場差 var / fig_adj を含む版）。
+最終確認の NN（run_nn.py / run_ft.py が既定で読む seq.npy）は `--no-var --name seq` で作った 38値の版。
+過去走の値の欠損は 0 で埋める（学習済みのモデルがこの入力で学習しているので、欠損の印の列は足していない）。
 """
 from __future__ import annotations
 
@@ -123,6 +125,7 @@ def build(df: pd.DataFrame, std: pd.Series, target_mask: np.ndarray, return_src:
     fs = num(df["field_size"]).to_numpy()
     wt = num(df["result_weight_kg"]).where(df["has_result"].astype(bool)).to_numpy()
     wch = num(df["weight_change_kg"]).where(df["has_result"].astype(bool)).to_numpy()
+    has_res = df["has_result"].astype(bool).to_numpy()
     uma = num(df["umaban"]).to_numpy()
     age = num(df["age"]).to_numpy()
     pmat = pr[P_COLS].to_numpy()
@@ -139,6 +142,10 @@ def build(df: pd.DataFrame, std: pd.Series, target_mask: np.ndarray, return_src:
         sel = same
         s_ = src[sel]
         t_ = tgt[sel]
+        # 過去走は結果のある出走であること（結果の無い行を valid=1・結果 0 として並べない）。今のデータ版では起きない
+        if not has_res[s_].all():
+            raise SystemExit(f"予想する日より前に結果の無い出走が {int((~has_res[s_]).sum())} 件ある（k={k}）。"
+                             "過去走の選び方が想定していない入力なので止める")
         days = (cur_date[sel] - df["race_date"].to_numpy()[s_]).astype("timedelta64[D]").astype(float)
         vals = {
             "valid": np.ones(sel.sum()),
@@ -181,11 +188,15 @@ def main():
     print("standards", len(std), flush=True)
     target = (df["race_date"] >= "2009-01-01").to_numpy()
     if "--check" not in sys.argv:
-        rows = pd.read_parquet(OUT / "rows.parquet", columns=["race_id", "umaban", "race_date"])
+        rows = pd.read_parquet(OUT / "rows.parquet", columns=["race_id", "umaban", "ketto_num", "race_date"])
         tab = df[df["race_date"] >= "2009-01-01"]
-        assert len(tab) == len(rows), (len(tab), len(rows))
-        assert (tab["race_id"].to_numpy() == rows["race_id"].to_numpy()).all()
-        assert (tab["umaban"].astype(str).to_numpy() == rows["umaban"].astype(str).to_numpy()).all()
+        # 特徴量表と同じ行の順であること（同じレース・同じ馬番・同じ馬）
+        if len(tab) != len(rows):
+            raise SystemExit(f"行数が特徴量表と違う: {len(tab)} / {len(rows)}")
+        for c in ("race_id", "umaban", "ketto_num"):
+            bad = int((tab[c].astype(str).to_numpy() != rows[c].astype(str).to_numpy()).sum())
+            if bad:
+                raise SystemExit(f"{c} が特徴量表と {bad} 行で違う（データセット {DS} と表 {OUT} の組み合わせを確かめる）")
     if "--check" in sys.argv:
         rng = np.random.default_rng(0)
         days = df.loc[(df["race_date"] >= "2015-01-01") & df["has_result"], "race_date"].unique()

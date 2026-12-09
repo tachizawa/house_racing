@@ -2,13 +2,14 @@
 
 買い方（1レースあたり）: 単勝 1位の1点 / 複勝 上位3頭 3点 / ワイド 3頭ボックス 3点 / 馬連 3頭ボックス 3点 / 3連複 1点 / 3連単 3頭ボックス 6点。各 100円。
 払戻は確定（data/market の CURRENT の payouts.csv、100円あたり）。同着で組が複数あるときは当たった組の払戻をすべて足す。
+上位3頭は select_rule.race_eh の picks（eh_n・的中数と同じ並べ方）。閾値は select_rule.thresholds()。
+払戻の版は1つのデータ区分だけ・同じ組の行は1つだけであること、対象のレースに特払・不成立が無く、
+選んだ馬に返還（取消・除外）が無いことを確かめる（どれかがあれば止まる。返還の計算はしていない）。
 回収率の区間は開催日ごとにまとめたブートストラップ。
 
   python scripts/ml/nn/roi_2026.py
 """
-import glob
 import itertools
-import re
 import sys
 from pathlib import Path
 
@@ -23,23 +24,24 @@ MK = Path(__file__).resolve().parents[3] / "data/market"
 FWD_MK = Path(__file__).resolve().parents[3] / "data/_fwd_market"
 NN = L.TABLE
 FWD = L.TABLE.parent / "nn_fwd"
-RULES = {"馬体重あり": ("ft", 1.7852659225463867, 1.9563, 2.0156), "前日条件": ("ftp", 1.7937591075897217, 1.9683, 2.0270)}   # 約12% / 約5% / 約3%（目標 2.15、wf2019〜2023 で決めた副の閾値）
+RULES = {"馬体重あり": ("ft", "wf"), "前日条件": ("ftp", "wfp")}   # 約12% / 約5% / 約3% は目標 2.00 / 2.10 / 2.15（wf2019〜2023 で決めた閾値）
 
 
-def top3(run, period):
-    files = [f for f in sorted(glob.glob(str(L.TABLE / "runs" / run / f"seed[0-2]_global_{period}.parquet")))
-             if re.fullmatch(r"seed\d_global_" + period + r"\.parquet", Path(f).name)]
-    ps = [pd.read_parquet(f).set_index("row")["score"].sort_index() for f in files]
-    idx = ps[0].index
-    for q in ps[1:]:
-        assert q.index.equals(idx)
-    r = S._rows().loc[idx]
-    rid = r["race_id"].to_numpy()
-    z = sum((q - q.groupby(rid).transform("mean")) / q.groupby(rid).transform("std").replace(0, 1) for q in ps) / len(ps)
-    d = pd.DataFrame({"race": rid, "u": r["umaban"].astype(str).to_numpy(), "z": z.to_numpy()})
-    d = d.sort_values(["race", "z", "u"], ascending=[True, False, True], kind="mergesort")
-    d = d[d.groupby("race").cumcount() < 3]
-    return d.groupby("race")["u"].apply(list)
+def read_market(name: str, cols: list[str]) -> pd.DataFrame:
+    """払戻の版の CSV（元の版と、09-19 以降を足した data/_fwd_market の版）。データ区分が1つだけであることを確かめる。"""
+    ver = (MK / "CURRENT").read_text().strip()
+    paths = [MK / "versions" / ver / name]
+    extra = sorted((FWD_MK / "versions").glob(f"*/{name}"))
+    if extra and "--no-extra" not in sys.argv:
+        paths.append(extra[-1])
+    out = []
+    for p in paths:
+        d = pd.read_csv(p, dtype=str, usecols=cols + ["data_kubun"])
+        kubun = sorted(d["data_kubun"].dropna().unique())
+        assert len(kubun) == 1, f"{p}: データ区分が混ざっている {kubun}（優先順位での選び方は未実装）"
+        # 重なるレースは元の版を使う
+        out.append(d if not out else d[~d["race_id"].isin(set(out[0]["race_id"]))])
+    return pd.concat(out, ignore_index=True)
 
 
 def tickets(p):
@@ -53,27 +55,29 @@ BT = {"単勝": "tansyo", "複勝": "fukusyo", "ワイド": "wide", "馬連": "u
 
 
 def main():
-    ver = (MK / "CURRENT").read_text().strip()
-    cols = dict(dtype={"race_id": str, "combination": str}, usecols=["race_id", "bet_type", "combination", "payout_yen"])
-    pay = pd.read_csv(MK / "versions" / ver / "payouts.csv", **cols)
-    # 09-19 以降は data/_fwd_market の版（10〜12月を足すために別に取得。data/market の CURRENT は動かしていない）。重なるレースは元の版を使う
-    extra = sorted((FWD_MK / "versions").glob("*/payouts.csv"))
-    if extra and "--no-extra" not in sys.argv:
-        add = pd.read_csv(extra[-1], **cols)
-        pay = pd.concat([pay, add[~add["race_id"].isin(set(pay["race_id"]))]])
-    pay["payout_yen"] = pd.to_numeric(pay["payout_yen"], errors="coerce").fillna(0)
-    pay = pay.groupby(["race_id", "bet_type", "combination"])["payout_yen"].sum()
+    # 09-19 以降は data/_fwd_market の版（10〜12月を足すために別に取得。data/market の CURRENT は動かしていない）
+    pay = read_market("payouts.csv", ["race_id", "bet_type", "combination", "payout_yen"])
+    pay = pay[pay["combination"].notna()]
+    assert not pay.duplicated(["race_id", "bet_type", "combination"]).any(), "同じ組の払戻の行が重なっている"
+    pay = pay.set_index(["race_id", "bet_type", "combination"])["payout_yen"].pipe(pd.to_numeric, errors="coerce").fillna(0).sort_index()
     pay_races = set(pay.index.get_level_values(0))
-    for label, (pre, t12, t5, t3) in RULES.items():
+    pr = read_market("payout_races.csv", ["race_id", "fuseiritu", "tokubarai", "henkan_umaban"]).set_index("race_id")
+    henkan = pr["henkan_umaban"].dropna().str.split(";").to_dict()
+    for label, (pre, wf) in RULES.items():
+        th = S.thresholds(wf)
+        t12, t5, t3 = th[2.0], th[2.10], th[2.15]
         parts_ = []
         for table, run, period in [(NN, f"{pre}_final", "2026"), (NN, f"{pre}_final", "late"), (FWD, f"fwd_{pre}_final", "fwd")]:
             S.L.TABLE = table
             S._R = None
-            eh = S.race_eh(f"runs/{run}/seed[0-2]_global_{period}")
-            parts_.append(eh.join(top3(run, period).rename("picks"), how="inner"))
+            parts_.append(S.race_eh(f"runs/{run}/seed[0-2]_global_{period}"))
         d = pd.concat(parts_)
         assert not d.index.duplicated().any()
         d = d[d.index.isin(pay_races)]
+        odd = pr.reindex(d.index)[["fuseiritu", "tokubarai"]].notna().any(axis=1)
+        assert not odd.any(), f"特払・不成立のレースがある（未対応）: {list(d.index[odd])[:5]}"
+        back = [rid for rid, p in d["picks"].items() if set(p) & set(henkan.get(rid, []))]
+        assert not back, f"選んだ馬に返還がある（未対応）: {back[:5]}"
         rows = []
         for rid, r in d.iterrows():
             out = {"race": rid, "date": r["date"], "eh_n": r["eh_n"], "hits": r["hits"]}

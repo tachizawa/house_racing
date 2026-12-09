@@ -5,6 +5,7 @@
   --final で確認用: 学習 2014〜2023 / ES 2024 / 評価 2025 と 2026-01-04〜10-18。
 
 予測は data/ml/explore/nn/runs/<name>/seed<k>_<期間>.parquet（row = 表の行番号, score）。
+探索用と --final は同じ --name に混ぜない（seed<k>_es.parquet が上書きされるので止める）。
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nnlib as L  # noqa: E402
+from nnlib import SEQX_COLS  # noqa: E402,F401  （以前の import 先の互換）
 
 PERIODS = {
     "explore": {"train": ("2014-01-01", "2022-12-31"), "es": ("2023-01-01", "2023-12-31"),
@@ -29,13 +31,6 @@ PERIODS = {
               "eval": {"2025": ("2025-01-01", "2025-12-31"),
                        "2026": ("2026-01-04", "2026-10-18")}},
 }
-
-
-SEQX_COLS = ["rel_f_pf_ewm_diff", "rel_f_pf_ewm_pct", "rel_s_fig_best5_pct", "rel_s_fig_best5_diff",
-             "rel_h_jockey_ae_diff", "rel_h_jockey_ae_recent_diff", "rel_o_str_mean3_diff",
-             "x_rel_x_fig_ewm_pct", "rel_f_margin_mean3_pct", "s_fig_best5", "f_pf_ewm",
-             "f_log_runs", "h_jockey_ae", "h_trainer_ae", "f_days_since", "t_oi_z", "t_best14_l1_rpct",
-             "c_futan_rel" ]
 
 
 def main() -> None:
@@ -57,15 +52,27 @@ def main() -> None:
     ap.add_argument("--seqx", action="store_true",
                     help="系列の各過去走に、その過去のレースの時点の特徴量（表の行）を足す（--seq と併用）")
     args = ap.parse_args()
+    if not args.seq:
+        unused = [f for f, on in [("--seqx", args.seqx), ("--seqx-set", args.seqx_set != "base"),
+                                  ("--pretrain-from", bool(args.pretrain_from)), ("--seqfile", args.seqfile != "seq")] if on]
+        if unused:
+            ap.error(f"{', '.join(unused)} は --seq と併用する（--seq が無いと使われない）")
+    if args.seqx_set != "base" and not args.seqx:
+        ap.error("--seqx-set は --seqx と併用する")
     split = dict(PERIODS["final" if args.final else "explore"])
     if args.train_start:
         split["train"] = (args.train_start, split["train"][1])
     if args.train_end:
         split["train"] = (split["train"][0], args.train_end)
-        assert json.loads(args.cfg).get("fixed"), "--train-end は ES の年を学習に含めうるので cfg の fixed と併用する"
+        if not json.loads(args.cfg).get("fixed"):
+            ap.error("--train-end は ES の年を学習に含めうるので cfg の fixed と併用する")
         ev_start = min(v[0] for v in split["eval"].values())
-        assert pd.Timestamp(args.train_end) < pd.Timestamp(ev_start), "--train-end が評価期間と重なっている"
+        if pd.Timestamp(args.train_end) >= pd.Timestamp(ev_start):
+            ap.error("--train-end が評価期間と重なっている")
     out = L.TABLE / "runs" / args.name
+    other = out / ("summary.json" if args.final else "summary_final.json")
+    if other.exists():
+        ap.error(f"{out} には{'探索用' if args.final else ' --final'}の結果がある。seed<k>_es.parquet が上書きされるので別の --name にする")
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "log.txt", "a", encoding="utf-8")
 
@@ -85,45 +92,9 @@ def main() -> None:
     log(f"num {len(num)} (+flags {len(prep.flag_cols)}) cat {len(cat)}")
     seq = None
     if args.seq:
-        seq = np.load(L.TABLE / f"{args.seqfile}.npy").astype(np.float32)
-        v = seq[tr_m][..., 0] > 0.5           # 学習期間の行の、実在する過去走だけで標準化
-        vals = seq[tr_m][v]
-        mu, sd = vals.mean(0), vals.std(0)
-        mu[0], sd[0] = 0.0, 1.0
-        sd[sd < 1e-6] = 1.0
-        valid = seq[..., :1] > 0.5
-        seq = np.where(valid, (seq - mu) / sd, 0.0).astype(np.float16)
-        seq[..., 0] = valid[..., 0]
-        if args.seqx:
-            # 過去走のレースの「その時点の」特徴量（表の行。過去走の日の as-of）と、そのレースの出走馬の平均
-            race = rows["race_id"].to_numpy()
-            fld = {}
-            for c in ("s_fig_best5", "f_pf_ewm", "h_jockey_ae", "o_str_mean3"):
-                fld[f"_fld_{c}"] = pd.Series(feats[c].to_numpy()).groupby(race).transform("mean").to_numpy()
-            if args.seqx_set == "big":
-                ped = ("rel_stx", "rel_st_", "rel_par", "rel_brd")
-                big = [c for c in num if (c.startswith(("rel_", "x_rel_", "x_gap3_", "x_gapmax_"))
-                                          or c.endswith(("_rpct", "_rdiff", "_gap3")))
-                       and not c.startswith(ped)]
-                xcols = list(dict.fromkeys(SEQX_COLS + big)) + list(fld)
-            else:
-                xcols = SEQX_COLS + list(fld)
-            log(f"seqx {len(xcols)} columns")
-            X = np.column_stack([feats[c].to_numpy(dtype=np.float32) if c in feats else fld[c]
-                                 for c in xcols]).astype(np.float32)
-            lo, hi = np.nanpercentile(X[tr_m], [0.5, 99.5], axis=0)
-            Xc = np.clip(X, lo, hi)
-            mu, sd = np.nanmean(Xc[tr_m], 0), np.nanstd(Xc[tr_m], 0)
-            sd[~(sd > 1e-6)] = 1.0
-            Z = np.nan_to_num((Xc - mu) / sd).astype(np.float32)
-            sf = L.TABLE / f"{args.seqfile}_src.npy"
-            src = np.load(sf if sf.exists() else L.TABLE / "seq_src.npy")
-            assert src.shape[1] == seq.shape[1], (src.shape, seq.shape)
-            has = (src >= 0)[..., None]
-            ext = np.where(has, Z[np.maximum(src, 0)], 0.0).astype(np.float16)
-            seq = np.concatenate([seq, has.astype(np.float16), ext], axis=-1)
-            del X, Xc, Z, ext
-        log(f"seq {seq.shape}")
+        # 前処理は nnlib.load_seq（run_ft.py と共通）。--drop-prefix に当たる列は seqx にも入れない
+        seq = L.load_seq(rows, feats, tr_m, seqfile=args.seqfile, seqx=args.seqx, seqx_set=args.seqx_set,
+                         num=num, drops=drops, log=log)
     pre = None
     if args.pretrain_from and seq is not None:
         pm = L.year_mask(rows, args.pretrain_from, split["train"][1]) & (seq[:, 0, 0] > 0.5)
@@ -170,20 +141,23 @@ def main() -> None:
                 break
             except L.Interrupted:
                 torch.cuda.empty_cache()
-        res = {"es_best": float(best), "sec": round(time.time() - t0)}
         es_in_train = pd.Timestamp(split["train"][1]) >= pd.Timestamp(split["es"][0])
+        # ES の年を学習に含めたとき（--train-end）は、その年の値は学習した年の中の値なので、的中数も予測も残さない
+        res = {"es_best": float("nan") if es_in_train else float(best), "sec": round(time.time() - t0)}
         for k, rb in {"es": es, **evs}.items():
+            if k == "es" and es_in_train:
+                res[k] = float("nan")
+                continue
             sc = L.predict(model, rb, device)
             h = L.hits_at3(sc, rb.top3.numpy(), rb.mask.numpy())
-            # ES の年を学習に含めたとき（--train-end）は、その年の値は学習した年の中の値なので残さない
-            res[k] = float("nan") if (k == "es" and es_in_train) else float(h.mean())
+            res[k] = float(h.mean())
             m = rb.mask.numpy()
             pd.DataFrame({"row": rb.row[m], "score": sc[m]}).to_parquet(
                 out / f"seed{seed}_{k}.parquet", index=False)
         log(f"seed {seed} {json.dumps(res)}")
         results[seed] = res
     summary = {"cfg": asdict(L.TrainCfg(**base)), "drop": drops, "final": args.final,
-               "seq": args.seq, "wseq": args.wseq,
+               "seq": args.seq, "wseq": args.wseq, "split": split, "args": vars(args),
                "results": results}
     (out / f"summary{'_final' if args.final else ''}.json").write_text(
         json.dumps(summary, indent=1), encoding="utf-8")

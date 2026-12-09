@@ -2,6 +2,10 @@
 前向きの閾値（Y より前の年だけで目標 2.00 の T を決める）で年ごとに選んだレースの的中数を見る。学習はしない。
 
   python scripts/ml/nn/old_wf_rule.py [--target 2.0] [--seeds 0,1,2]
+
+入力 data/ml/explore/g1/wf_nn/<name>/Y<年>_seed<k>.parquet（列 variant / row / score。row は table40 の行番号）は、
+ブランチ worktree-g1-venue-study の scripts/ml/g1/wf_nn.py（--name nn40seq。base_wf_rule.py が読む base も同じ）が書いた。
+このブランチには入れていない。eh_n の出し方は select_rule.eh_from_scores と共通。
 """
 from __future__ import annotations
 
@@ -19,30 +23,17 @@ ROOT = Path(__file__).resolve().parents[3] / "data/ml/explore/g1"
 WF = ROOT / "wf_nn/nn40seq"
 
 
+def _has_result_race(df: pd.DataFrame, r: pd.DataFrame) -> np.ndarray:
+    """結果の無い馬しかいないレースは除く（評価の対象外）。"""
+    return pd.Series(r["has_result"].to_numpy(), index=df.index).groupby(df["race"]).transform("any").to_numpy()
+
+
 def year_eh(rows: pd.DataFrame, y: int, seeds) -> pd.DataFrame:
     ps = []
     for k in seeds:
         d = pd.read_parquet(WF / f"Y{y}_seed{k}.parquet")
         ps.append(d[d["variant"] == "global"].set_index("row")["score"].sort_index())
-    idx = ps[0].index
-    for p in ps[1:]:
-        assert p.index.equals(idx), "種ごとの行がそろっていない"
-    r = rows.loc[idx]
-    rid = r["race_id"].to_numpy()
-    z = sum((p - p.groupby(rid).transform("mean")) / p.groupby(rid).transform("std").replace(0, 1) for p in ps) / len(ps)
-    q = sum(1 / (1 + np.exp(-(p + np.log(3 / 11)))) for p in ps) / len(ps)
-    df = pd.DataFrame({"race": rid, "z": z.to_numpy(), "q": q.to_numpy(),
-                       "t": r["target_top3"].fillna(0).to_numpy(), "u": r["umaban"].astype(str).to_numpy(),
-                       "has": r["has_result"].to_numpy()})
-    # 結果の無い馬しかいないレースは除く（評価の対象外）
-    ok = df.groupby("race")["has"].transform("any")
-    df = df[ok]
-    df["qn"] = df["q"] * 3 / df.groupby("race")["q"].transform("sum")
-    df = df.sort_values(["race", "z", "u"], ascending=[True, False, True], kind="mergesort")
-    top = df[df.groupby("race").cumcount() < 3]
-    out = pd.DataFrame({"hits": top.groupby("race")["t"].sum(), "eh_n": top.groupby("race")["qn"].sum()})
-    out["date"] = rows.groupby("race_id")["race_date"].first().reindex(out.index)
-    out["fs"] = df.groupby("race").size().reindex(out.index)
+    out = S.eh_from_scores(ps, rows, keep_race=_has_result_race)
     out["year"] = y
     out["jyo"] = rows.groupby("race_id")["jyo_cd"].first().reindex(out.index)
     out["gt"] = rows.groupby("race_id")["grade_tier"].first().reindex(out.index)

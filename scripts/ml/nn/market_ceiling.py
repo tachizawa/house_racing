@@ -10,36 +10,34 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[3] / "data/market"
 
 
-def marginals(years: list[str]) -> pd.DataFrame:
-    """3連複の確定オッズから馬ごとの市場の P(3着以内)（race_id, umaban, m）。中央の10場だけ。"""
-    ver = (ROOT / "CURRENT").read_text().strip()
-    d = pd.read_csv(ROOT / "versions" / ver / "odds_sanrenpuku.csv.gz", dtype={"race_id": str, "combination": str},
-                    usecols=["race_id", "combination", "odds"])
-    d = d[d["race_id"].str[:4].isin(years) & d["race_id"].str[8:10].isin([f"{i:02d}" for i in range(1, 11)])]
-    d["odds"] = pd.to_numeric(d["odds"], errors="coerce")
-    d = d[d["odds"] > 0]
-    d["p"] = 1 / d["odds"]
-    d["p"] /= d.groupby("race_id")["p"].transform("sum")
-    h = d.assign(umaban=d["combination"].str.split("-")).explode("umaban")
-    return h.groupby(["race_id", "umaban"])["p"].sum().rename("m").reset_index()
+def read_one_kubun(path: Path, cols: list[str], dtype: dict) -> pd.DataFrame:
+    """市場の版の CSV を読む。データ区分が1つだけであることを確かめる（混ざっていたら止まる。優先順位での選び方は未実装）。"""
+    d = pd.read_csv(path, dtype={**dtype, "data_kubun": str}, usecols=cols + ["data_kubun"])
+    kubun = sorted(d["data_kubun"].dropna().unique())
+    assert len(kubun) == 1, f"{path.name}: データ区分が混ざっている {kubun}"
+    return d.drop(columns="data_kubun")
 
 
 def main():
     year = sys.argv[1] if len(sys.argv) > 1 else "2025"
     ver = (ROOT / "CURRENT").read_text().strip()
-    d = pd.read_csv(ROOT / "versions" / ver / "odds_sanrenpuku.csv.gz", dtype={"race_id": str, "combination": str},
-                    usecols=["race_id", "combination", "odds"])
+    d = read_one_kubun(ROOT / "versions" / ver / "odds_sanrenpuku.csv.gz", ["race_id", "combination", "odds"],
+                       {"race_id": str, "combination": str})
+    assert not d.duplicated(["race_id", "combination"]).any(), "同じ組のオッズの行が重なっている"
     d = d[d["race_id"].str[:4] == year]
     d = d[d["race_id"].str[8:10].isin([f"{i:02d}" for i in range(1, 11)])]          # 中央の10場
-    flat = set(pd.read_parquet(Path(__file__).resolve().parents[3] / "data/ml/explore/nn/rows.parquet", columns=["race_id"])["race_id"])
-    d = d[d["race_id"].isin(flat)]                                                    # NN の表にあるレース（平地）だけ。障害戦を除く
+    rows = pd.read_parquet(Path(__file__).resolve().parents[3] / "data/ml/explore/nn/rows.parquet",
+                           columns=["race_id", "has_result"])
+    runners = rows[rows["has_result"].astype(bool)].groupby("race_id").size()   # 出走頭数（取消・除外を除く）
+    d = d[d["race_id"].isin(set(rows["race_id"]))]                                                    # NN の表にあるレース（平地）だけ。障害戦を除く
     d["odds"] = pd.to_numeric(d["odds"], errors="coerce")
     d = d[d["odds"] > 0]
     d["p"] = 1 / d["odds"]
     d["p"] /= d.groupby("race_id")["p"].transform("sum")
-    pay = pd.read_csv(ROOT / "versions" / ver / "payouts.csv", dtype={"race_id": str, "combination": str},
-                      usecols=["race_id", "bet_type", "combination"])
-    pay = pay[pay["bet_type"] == "sanrenpuku"]
+    pay = read_one_kubun(ROOT / "versions" / ver / "payouts.csv", ["race_id", "bet_type", "combination"],
+                         {"race_id": str, "combination": str})
+    pay = pay[(pay["bet_type"] == "sanrenpuku") & pay["combination"].notna()]   # 特払・不成立の空の組番は勝ち組ではない
+    assert not pay.duplicated().any(), "同じ組の払戻の行が重なっている"
     one = pay.groupby("race_id").size()
     win = pay[pay["race_id"].isin(one[one == 1].index)].set_index("race_id")["combination"]   # 同着で組が複数のレースは除く
     h = d.assign(h=d["combination"].str.split("-")).explode("h")
@@ -50,7 +48,7 @@ def main():
     top = top[top["race_id"].isin(win.index)]
     top["hit"] = [hh in set(win[r].split("-")) for r, hh in zip(top["race_id"], top["h"])]
     res = pd.DataFrame({"eh": e}).join(top.groupby("race_id")["hit"].sum().rename("hits"), how="inner")
-    res["fs"] = m.groupby("race_id").size().reindex(res.index)
+    res["fs"] = runners.reindex(res.index)
     print(f"{year}: {len(res)}R  市場の最善3頭の期待的中 {res['eh'].mean():.3f}  実際 {res['hits'].mean():.3f}  "
           f"P(3着以内) の合計の平均 {m.groupby('race_id')['m'].sum().mean():.3f}")
     print("期待的中の分布（分位）", res["eh"].quantile([0.5, 0.75, 0.9, 0.95, 0.99]).round(3).to_dict(), "最大", round(res["eh"].max(), 3))

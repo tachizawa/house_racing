@@ -5,10 +5,14 @@ eh_n: 種ごとの生の出力から P(3着以内) = sigmoid(score + log(3/11))�
       較正はされていない（実際の的中より約 0.09 低く出る）。順位づけの指標として使う。
       T は絶対値なので、平均する種の本数（既定 3本）も規則の一部。
 
-  python scripts/ml/nn/select_rule.py fit                          # wf2019〜wf2023（種0〜2）だけで T を決めて select_rule.json に保存
-  python scripts/ml/nn/select_rule.py apply RUN [SEEDS] PERIOD ... # 固定した T を当てる（例 apply ft_final "[0-2]" global_2025 global_2026）
+  python scripts/ml/nn/select_rule.py fit [--wf wfp]               # <wf>2019〜2023（種0〜2）だけで T を決めて select_rule.json に保存
+  python scripts/ml/nn/select_rule.py apply [--wf wfp] RUN [SEEDS] PERIOD ...  # 固定した T を当てる（例 apply ft_final "[0-2]" global_2025 global_2026）
   python scripts/ml/nn/select_rule.py fit-on RUN PERIOD [PERIOD ...] # 別の run の1期間で T を決め、残りの期間に当てる
   python scripts/ml/nn/select_rule.py curve [--wf wfp] RUN:SEEDS:PERIOD ...  # 目標 2.00〜2.15 の T（<wf>2019〜2023 で決める）ごとに当てる
+
+select_rule.json: 馬体重ありの T は最上位の "T"、前日条件（wfp）の T は "preday" の "T"。どちらも目標 2.00。
+副の閾値（目標 2.05 / 2.10 / 2.15。約5% は 2.10）は保存せず、同じ wf の表から choose_t で毎回出す（thresholds()）。
+目標 2.00 を出し直した値が保存した T と一致しないときは止まる。
 
 区間は開催日ごとにまとめたブートストラップ（同じ日のレースの揺れを含む）。
 """
@@ -27,9 +31,49 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nnlib as L  # noqa: E402
 
-RULE = L.TABLE / "select_rule.json"
+# 規則と wf の表は常に元の表（data/ml/explore/nn）から読む。fwd_predict.py などが L.TABLE を差し替えても変わらない
+MAIN = L.ROOT / "data/ml/explore/nn"
+RULE = MAIN / "select_rule.json"
 MIN_RACES = 200   # 上位の少数レースの揺れで T が決まらないように
 WF_YEARS = range(2019, 2024)
+N_SEEDS = 3       # T は絶対値なので、平均する種の本数も規則の一部
+TARGETS = (2.0, 2.05, 2.10, 2.15)
+RULE_KEYS = {"wf": None, "wfp": "preday"}   # wf の系列 → select_rule.json の中の場所（None は最上位）
+
+
+def rank_key() -> str:
+    """上位3頭の並べ方: 既定は PL のスコア（z）。KEIBA_RANK_BY=q なら BCE 頭の P(3着以内) の順（期待的中数を最大にする選び方）。"""
+    return "q" if os.environ.get("KEIBA_RANK_BY") == "q" else "z"
+
+
+def eh_from_scores(ps: list[pd.Series], rows: pd.DataFrame, keep_race=None) -> pd.DataFrame:
+    """種ごとの生の点数（index = rows の行番号）から、レースごとの上位3頭・的中数・eh_n を出す。
+
+    rows は race_id / race_date / target_top3 / umaban を持つ表全体。keep_race（df → 馬ごとの bool）で
+    レースを絞れる（old_wf_rule.py の「結果の無い馬しかいないレースを除く」）。
+    """
+    idx = ps[0].index
+    for p in ps[1:]:
+        assert p.index.equals(idx), "種ごとの行がそろっていない"
+    r = rows.loc[idx]
+    rid = r["race_id"].to_numpy()
+    z = sum((p - p.groupby(rid).transform("mean")) / p.groupby(rid).transform("std").replace(0, 1)
+            for p in ps) / len(ps)
+    q = sum(1 / (1 + np.exp(-(p + np.log(3 / 11)))) for p in ps) / len(ps)
+    df = pd.DataFrame({"race": rid, "z": z.to_numpy(), "q": q.to_numpy(),
+                       "t": r["target_top3"].fillna(0).to_numpy(), "u": r["umaban"].astype(str).to_numpy()})
+    if keep_race is not None:
+        df = df[keep_race(df, r)]
+    df["qn"] = df["q"] * 3 / df.groupby("race")["q"].transform("sum")
+    # 馬番は2桁の文字列（"01"〜"18"）なので、文字列の順でも数の順と同じ
+    df = df.sort_values(["race", rank_key(), "u"], ascending=[True, False, True], kind="mergesort")
+    top = df[df.groupby("race").cumcount() < 3]
+    out = pd.DataFrame({"hits": top.groupby("race")["t"].sum(), "eh_n": top.groupby("race")["qn"].sum()})
+    out["picks"] = top.groupby("race")["u"].agg(list).reindex(out.index)   # 上位3頭の馬番（並べた順）
+    out["date"] = rows.groupby("race_id")["race_date"].first().reindex(out.index)
+    out["fs"] = df.groupby("race").size().reindex(out.index)   # 予測のある出走馬の数（取消・除外を除いた頭数）
+    out["n_seeds"] = len(ps)
+    return out
 
 
 def race_eh(pattern: str) -> pd.DataFrame:
@@ -38,26 +82,7 @@ def race_eh(pattern: str) -> pd.DataFrame:
     files = sorted(f for f in glob.glob(str(L.TABLE / pattern) + ".parquet")
                    if re.fullmatch(r"seed\d+_(global_)?" + re.escape(period) + r"\.parquet", Path(f).name))
     assert files, pattern
-    ps = [pd.read_parquet(f).set_index("row")["score"] for f in files]
-    idx = ps[0].index
-    for p in ps[1:]:
-        assert p.index.equals(idx), "種ごとの行がそろっていない"
-    z = sum((p - p.groupby(_rid(idx)).transform("mean")) / p.groupby(_rid(idx)).transform("std").replace(0, 1)
-            for p in ps) / len(ps)
-    q = sum(1 / (1 + np.exp(-(p + np.log(3 / 11)))) for p in ps) / len(ps)
-    r = _rows().loc[idx]
-    df = pd.DataFrame({"race": r["race_id"].to_numpy(), "z": z.to_numpy(), "q": q.to_numpy(),
-                       "t": r["target_top3"].fillna(0).to_numpy(), "u": r["umaban"].astype(str).to_numpy()})
-    df["qn"] = df["q"] * 3 / df.groupby("race")["q"].transform("sum")
-    # 上位3頭の並べ方: 既定は PL のスコア（z）。KEIBA_RANK_BY=q なら BCE 頭の P(3着以内) の順（期待的中数を最大にする選び方）
-    key = "q" if os.environ.get("KEIBA_RANK_BY") == "q" else "z"
-    df = df.sort_values(["race", key, "u"], ascending=[True, False, True], kind="mergesort")
-    top = df[df.groupby("race").cumcount() < 3]
-    out = pd.DataFrame({"hits": top.groupby("race")["t"].sum(), "eh_n": top.groupby("race")["qn"].sum()})
-    out["date"] = _rows().groupby("race_id")["race_date"].first().reindex(out.index)
-    out["fs"] = df.groupby("race").size().reindex(out.index)   # 予測のある出走馬の数（取消・除外を除いた頭数）
-    out["n_seeds"] = len(files)
-    return out
+    return eh_from_scores([pd.read_parquet(f).set_index("row")["score"] for f in files], _rows())
 
 
 _R = None
@@ -68,10 +93,6 @@ def _rows():
     if _R is None:
         _R = pd.read_parquet(L.TABLE / "rows.parquet", columns=["race_id", "race_date", "target_top3", "umaban"])
     return _R
-
-
-def _rid(idx):
-    return _rows().loc[idx, "race_id"].to_numpy()
 
 
 def boot_day(s: pd.DataFrame, n: int = 2000, seed: int = 0) -> tuple[float, float]:
@@ -89,10 +110,13 @@ def boot_day(s: pd.DataFrame, n: int = 2000, seed: int = 0) -> tuple[float, floa
 def choose_t(df: pd.DataFrame, target: float = 2.0) -> tuple[float, int, float]:
     d = df.sort_values("eh_n", ascending=False, kind="mergesort")
     cm = d["hits"].expanding().mean().to_numpy()
-    ok = np.flatnonzero((cm >= target) & (np.arange(len(d)) + 1 >= MIN_RACES))
+    eh = d["eh_n"].to_numpy()
+    # 「eh_n ≥ T」で選ぶ集合が、平均を測った上位 k 件と一致する切れ目だけを候補にする（境界で eh_n が同値なら、その組をまとめて含めるか外す）
+    cut = np.r_[eh[1:] < eh[:-1], True]
+    ok = np.flatnonzero((cm >= target) & (np.arange(len(d)) + 1 >= MIN_RACES) & cut)
     assert len(ok), f"平均 {target} に届くカバー率が無い"
     k = ok[-1] + 1
-    return float(d["eh_n"].iloc[k - 1]), k, k / len(d)
+    return float(eh[k - 1]), k, k / len(d)
 
 
 def fs_baseline(df: pd.DataFrame, n: int) -> float:
@@ -140,18 +164,78 @@ def report(df: pd.DataFrame, t: float, label: str, vs_fs: bool = False):
 
 
 def wf_table(prefix: str = "wf") -> pd.DataFrame:
-    return pd.concat([race_eh(f"runs/{prefix}{y}/seed[0-2]_global_test").assign(year=y) for y in WF_YEARS])
+    """<prefix>2019〜2023 の保存済みの予測（種0〜2）。常に元の表（MAIN）から読む。"""
+    global _R
+    saved = (L.TABLE, _R)
+    if L.TABLE != MAIN:
+        L.TABLE, _R = MAIN, None
+    try:
+        df = pd.concat([race_eh(f"runs/{prefix}{y}/seed[0-2]_global_test").assign(year=y) for y in WF_YEARS])
+    finally:
+        if saved[0] != MAIN:
+            L.TABLE, _R = saved
+    bad = sorted(set(df["n_seeds"]) - {N_SEEDS})
+    assert not bad, f"{prefix}: 種が {N_SEEDS} 本でない年がある（{bad}）"
+    return df
+
+
+def _check_rank_key(rule: dict) -> None:
+    want = rule.get("rank_by", "z")
+    if rank_key() != want:
+        raise SystemExit(f"規則は上位3頭を {want} の順で決めて固定した。KEIBA_RANK_BY={rank_key()} では当てられない")
+
+
+def saved_rule(prefix: str = "wf") -> dict:
+    """select_rule.json の中の、wf の系列 prefix の規則（T・n_seeds など）。"""
+    rule = json.loads(RULE.read_text(encoding="utf-8"))
+    key = RULE_KEYS[prefix]
+    return rule if key is None else rule[key]
+
+
+_TH: dict = {}
+
+
+def thresholds(prefix: str = "wf") -> dict[float, float]:
+    """目標ごとの閾値 {2.0: T, 2.05: …, 2.10: …(約5%), 2.15: …}。2.0 は保存した T、ほかは同じ wf の表から出す。"""
+    if prefix not in _TH:
+        rule = saved_rule(prefix)
+        _check_rank_key(rule)
+        wf = wf_table(prefix)
+        ts = {g: choose_t(wf, g)[0] for g in TARGETS}
+        if ts[2.0] != rule["T"]:
+            raise SystemExit(f"{prefix} の表から出し直した T {ts[2.0]!r} が select_rule.json の T {rule['T']!r} と違う。"
+                             "予測か表が変わっている")
+        _TH[prefix] = ts
+    return _TH[prefix]
+
+
+def _pop_opt(argv: list[str], name: str, default: str) -> tuple[list[str], str]:
+    if name not in argv:
+        return argv, default
+    i = argv.index(name)
+    return argv[:i] + argv[i + 2:], argv[i + 1]
 
 
 def main(argv):
     if argv[0] == "fit":
-        df = wf_table()
+        argv, prefix = _pop_opt(argv, "--wf", "wf")
+        df = wf_table(prefix)
         t, k, cov = choose_t(df)
-        rule = {"T": t, "fit_on": "wf2019-2023 seed0-2 global_test", "n_seeds": 3, "fit_races": len(df),
-                "fit_selected": int(k), "fit_coverage": float(cov),
-                "fit_hits": float(df[df["eh_n"] >= t]["hits"].mean())}
-        RULE.write_text(json.dumps(rule, indent=1), encoding="utf-8")
-        print(json.dumps(rule, indent=1))
+        block = {"T": t, "fit_on": f"{prefix}2019-2023 seed0-2 global_test", "n_seeds": N_SEEDS, "rank_by": rank_key(),
+                 "fit_races": len(df), "fit_selected": int(k), "fit_coverage": float(cov),
+                 "fit_hits": float(df[df["eh_n"] >= t]["hits"].mean())}
+        whole = json.loads(RULE.read_text(encoding="utf-8")) if RULE.exists() else {}
+        key = RULE_KEYS[prefix]
+        cur = whole if key is None else whole.get(key, {})
+        # 固定した T は書き換えない（事前登録）。同じ値なら、まだ無い欄だけ足す（既にある説明などは残す）
+        if "T" in cur and cur["T"] != t:
+            raise SystemExit(f"select_rule.json の {prefix} の T {cur['T']!r} は固定済み。出し直した値 {t!r} と違うので書き換えない")
+        if key is None:
+            whole = {**block, **whole}
+        else:
+            whole[key] = {**block, **cur}
+        RULE.write_text(json.dumps(whole, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(json.dumps(whole, ensure_ascii=False, indent=1))
     elif argv[0] == "fit-on":
         df = race_eh(f"runs/{argv[1]}/seed*_{argv[2]}")
         t, k, cov = choose_t(df)
@@ -159,12 +243,17 @@ def main(argv):
         for p in argv[3:]:
             report(race_eh(f"runs/{argv[1]}/seed*_{p}"), t, f"{argv[1]} {p}")
     elif argv[0] == "apply":
-        t = json.loads(RULE.read_text(encoding="utf-8"))["T"]
+        argv, prefix = _pop_opt(argv, "--wf", "wf")
+        rule = saved_rule(prefix)
+        _check_rank_key(rule)
+        t, n_seeds = rule["T"], rule.get("n_seeds", N_SEEDS)
         run, seeds = argv[1], (argv[2] if argv[2].startswith("[") else "[0-2]")
         periods = [p for p in argv[2:] if not p.startswith("[")]
         both = []
         for p in periods:
             df = race_eh(f"runs/{run}/seed{seeds}_{p}")
+            if df["n_seeds"].iloc[0] != n_seeds:
+                raise SystemExit(f"T は種 {n_seeds} 本の平均で決めた。{run} {p} は種 {df['n_seeds'].iloc[0]} 本なので当てられない")
             both.append(report(df, t, f"{run} {p} 種{df['n_seeds'].iloc[0]}本"))
         if len(both) > 1:
             s = pd.concat(both)
@@ -172,11 +261,7 @@ def main(argv):
             print(f"{'合算':30s} 選んだ {len(s)}R 的中 {s['hits'].mean():.3f} [{lo:.3f}, {hi:.3f}]")
     elif argv[0] == "curve":
         # --wf PREFIX で T を決めるウォークフォワードの系列を変える（前日条件は wfp）
-        prefix = "wf"
-        if "--wf" in argv:
-            i = argv.index("--wf")
-            prefix = argv[i + 1]
-            argv = argv[:i] + argv[i + 2:]
+        argv, prefix = _pop_opt(argv, "--wf", "wf")
         wf = wf_table(prefix)
         targets = [2.0, 2.05, 2.10, 2.15]
         ts = {g: choose_t(wf, g) for g in targets}

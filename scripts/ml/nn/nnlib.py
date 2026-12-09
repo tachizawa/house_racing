@@ -26,7 +26,7 @@ MAXH = 18
 # ---------------------------------------------------------------- 時刻ガード
 # 既定では無効。GPU を他の処理と分け合う時間帯があるときだけ環境変数で指定する:
 #   KEIBA_NN_GPU_BLOCK="08:45-10:00"  この時間帯は GPU で学習しない（学習中なら種を捨てて待ち、明けたらやり直す）
-#   KEIBA_NN_STOP_AT="13:45"          jobq.py がこの時刻以降に新しい実験を取らない（23:00 まで）
+#                                     日をまたぐ指定（"23:00-01:00"）もできる。学習中はバッチごとに確かめる
 def _hm(text: str) -> dtime:
     h, m = text.strip().split(":")
     return dtime(int(h), int(m))
@@ -38,15 +38,9 @@ def gpu_blocked(now: datetime | None = None) -> bool:
         return False
     lo, hi = (_hm(x) for x in spec.split("-"))
     t = (now or datetime.now()).time()
-    return lo <= t < hi
-
-
-def no_new_experiments(now: datetime | None = None) -> bool:
-    spec = os.environ.get("KEIBA_NN_STOP_AT", "").strip()
-    if not spec:
-        return False
-    t = (now or datetime.now()).time()
-    return _hm(spec) <= t < dtime(23, 0)
+    if lo <= hi:
+        return lo <= t < hi
+    return t >= lo or t < hi       # 日をまたぐ時間帯
 
 
 def wait_until_gpu_free(log=print) -> None:
@@ -70,6 +64,8 @@ def load_table(columns: list[str] | None = None, add: list[str] | None = None):
         extra = pd.read_parquet(TABLE / f"{name}.parquet")
         assert len(extra) == len(feats)
         for c in extra.columns:
+            if c in feats.columns:
+                raise ValueError(f"{name}.parquet の列 {c} は表に既にある（同じ入力が二重になる）")
             # 文字列の列（ids の id_*）はカテゴリ（埋め込み）、それ以外は数値
             is_num = pd.api.types.is_numeric_dtype(extra[c])
             feats[c] = extra[c].to_numpy() if is_num else extra[c].astype(str).to_numpy()
@@ -162,8 +158,11 @@ def make_races(rows: pd.DataFrame, feats: pd.DataFrame, prep: Prep, mask: np.nda
     sub = rows.iloc[idx]
     num, cat = prep.transform(feats, idx)
     rid = sub["race_id"].to_numpy()
-    starts = np.flatnonzero(np.r_[True, rid[1:] != rid[:-1]])
-    ends = np.r_[starts[1:], len(rid)]
+    if len(rid):
+        starts = np.flatnonzero(np.r_[True, rid[1:] != rid[:-1]])
+        ends = np.r_[starts[1:], len(rid)]
+    else:                       # 該当する行が無い（空のレースの組を返す）
+        starts = ends = np.zeros(0, np.int64)
     R = len(starts)
     H = MAXH
     N = np.zeros((R, H, num.shape[1]), np.float32)
@@ -202,6 +201,71 @@ def make_races(rows: pd.DataFrame, feats: pd.DataFrame, prep: Prep, mask: np.nda
     return RaceBatch(torch.from_numpy(N), torch.from_numpy(C), torch.from_numpy(M),
                      torch.from_numpy(REL), torch.from_numpy(T3), ROW, rid[starts], S,
                      torch.from_numpy(RK), W)
+
+
+# ---------------------------------------------------------------- 過去走の系列
+# seqx: 各過去走に足す「その過去のレースの時点の」特徴量（表の行）。base は 18列 ＋ 出走馬の平均 4列
+SEQX_COLS = ["rel_f_pf_ewm_diff", "rel_f_pf_ewm_pct", "rel_s_fig_best5_pct", "rel_s_fig_best5_diff",
+             "rel_h_jockey_ae_diff", "rel_h_jockey_ae_recent_diff", "rel_o_str_mean3_diff",
+             "x_rel_x_fig_ewm_pct", "rel_f_margin_mean3_pct", "s_fig_best5", "f_pf_ewm",
+             "f_log_runs", "h_jockey_ae", "h_trainer_ae", "f_days_since", "t_oi_z", "t_best14_l1_rpct",
+             "c_futan_rel"]
+FLD_COLS = ("s_fig_best5", "f_pf_ewm", "h_jockey_ae", "o_str_mean3")   # レースの出走馬の平均（_fld_<列>）
+
+
+def load_seq(rows: pd.DataFrame, feats: pd.DataFrame, tr_m: np.ndarray, *, seqfile: str = "seq",
+             seqx: bool = False, seqx_set: str = "base", num: list[str] = (), drops: list[str] = (),
+             log=print) -> np.ndarray:
+    """過去走の系列（<seqfile>.npy）を学習期間の行で標準化する。seqx なら各過去走に表の行の特徴量を足す。
+
+    run_nn.py（--seq [--seqx]）と run_ft.py・fwd_predict.py（--seq --seqx base）の共通の前処理。
+    drops（列の接頭辞）に当たる列は seqx にも入れない。num は seqx_set="big" の列の元（drops を除いた数値列）。
+    """
+    seq = np.load(TABLE / f"{seqfile}.npy").astype(np.float32)
+    v = seq[tr_m][..., 0] > 0.5           # 学習期間の行の、実在する過去走だけで標準化
+    vals = seq[tr_m][v]
+    mu, sd = vals.mean(0), vals.std(0)
+    mu[0], sd[0] = 0.0, 1.0
+    sd[sd < 1e-6] = 1.0
+    valid = seq[..., :1] > 0.5
+    seq = np.where(valid, (seq - mu) / sd, 0.0).astype(np.float16)
+    seq[..., 0] = valid[..., 0]
+    if seqx:
+        def dropped(c: str) -> bool:
+            return any(c.startswith(p) for p in drops)
+
+        # 過去走のレースの「その時点の」特徴量（表の行。過去走の日の as-of）と、そのレースの出走馬の平均
+        race = rows["race_id"].to_numpy()
+        fld = {f"_fld_{c}": pd.Series(feats[c].to_numpy()).groupby(race).transform("mean").to_numpy()
+               for c in FLD_COLS if not dropped(c)}
+        base = [c for c in SEQX_COLS if not dropped(c)]
+        if seqx_set == "big":
+            ped = ("rel_stx", "rel_st_", "rel_par", "rel_brd")
+            big = [c for c in num if (c.startswith(("rel_", "x_rel_", "x_gap3_", "x_gapmax_"))
+                                      or c.endswith(("_rpct", "_rdiff", "_gap3")))
+                   and not c.startswith(ped) and not dropped(c)]
+            xcols = list(dict.fromkeys(base + big)) + list(fld)
+        elif seqx_set == "base":
+            xcols = base + list(fld)
+        else:
+            raise ValueError(f"seqx_set は base / big: {seqx_set}")
+        log(f"seqx {len(xcols)} columns")
+        X = np.column_stack([feats[c].to_numpy(dtype=np.float32) if c in feats else fld[c]
+                             for c in xcols]).astype(np.float32)
+        lo, hi = np.nanpercentile(X[tr_m], [0.5, 99.5], axis=0)
+        Xc = np.clip(X, lo, hi)
+        mu, sd = np.nanmean(Xc[tr_m], 0), np.nanstd(Xc[tr_m], 0)
+        sd[~(sd > 1e-6)] = 1.0
+        Z = np.nan_to_num((Xc - mu) / sd).astype(np.float32)
+        sf = TABLE / f"{seqfile}_src.npy"
+        src = np.load(sf if sf.exists() else TABLE / "seq_src.npy")
+        assert src.shape[1] == seq.shape[1], (src.shape, seq.shape)
+        has = (src >= 0)[..., None]
+        ext = np.where(has, Z[np.maximum(src, 0)], 0.0).astype(np.float16)
+        seq = np.concatenate([seq, has.astype(np.float16), ext], axis=-1)
+        del X, Xc, Z, ext
+    log(f"seq {seq.shape}")
+    return seq
 
 
 # ---------------------------------------------------------------- モデル
@@ -421,6 +485,8 @@ def pretrain_seq(model: "RaceModel", pre: dict, device, epochs: int, log=print, 
         perm = torch.randperm(N, generator=gen)
         tot = 0.0
         for i in range(0, N, bs):
+            if gpu_blocked():
+                raise Interrupted()
             b = perm[i:i + bs]
             z = model.encode_seq(X[b].to(device).unsqueeze(1)).squeeze(1)
             out = head(z)
@@ -466,6 +532,9 @@ def train_model(cfg: TrainCfg, prep: Prep, tr: RaceBatch, va: RaceBatch, device,
         perm = torch.randperm(R, generator=gen)
         tot = 0.0
         for i in range(0, R, cfg.bs):
+            if gpu_blocked():
+                log("GPU 使用不可の時間帯に入ったので、この種を捨てて中断する")
+                raise Interrupted()
             b = perm[i:i + cfg.bs]
             num, cat, m = tr.num[b].to(device), tr.cat[b].to(device), tr.mask[b].to(device)
             rel, t3 = tr.rel[b].to(device), tr.top3[b].to(device)
@@ -491,6 +560,9 @@ def train_model(cfg: TrainCfg, prep: Prep, tr: RaceBatch, va: RaceBatch, device,
             elif cfg.loss.startswith("pl+bce+mkt"):
                 # 例 "pl+bce+mkt1.0": 市場の P(3着以内) を柔らかい目標にした BCE を重み 1.0 で足す（オッズのあるレースだけ）
                 w = float(cfg.loss[len("pl+bce+mkt"):] or 1.0)
+                if tr.mkt is None:
+                    # 市場の確率を入れていた run_mkt.py は削除した（上乗せなし）。make_races は mkt を作らない
+                    raise ValueError("pl+bce+mkt の損失には RaceBatch.mkt（市場の P(3着以内)）が要るが、入っていない")
                 loss = pl_top3_loss(s, rel, m) + bce_loss(s, t3, m, bias)
                 mk = tr.mkt[b].to(device)
                 ok = m & ~torch.isnan(mk)

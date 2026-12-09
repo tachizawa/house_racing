@@ -20,10 +20,8 @@ def info(table):
 
 
 def main():
-    pre, t12, t5 = C.RULES["馬体重あり"]
-    d = pd.concat([C.load(C.NN, f"runs/{pre}_final/seed[0-2]_global_2026"),
-                   C.load(C.NN, f"runs/{pre}_final/seed[0-2]_global_late"),
-                   C.load(C.FWD, f"runs/fwd_{pre}_final/seed[0-2]_global_fwd")])
+    pre, t12, t5 = C.rule("馬体重あり")
+    d = C.load_2026(pre)   # 期間が重なっていれば止まる
     inf = pd.concat([info(C.NN), info(C.FWD)])
     inf = inf[~inf.index.duplicated()]
     d = d.join(inf, how="left")

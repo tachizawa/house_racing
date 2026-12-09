@@ -9,6 +9,9 @@
   seed<k>_global_<期間>.parquet          全体モデル（評価期間の全レース）
   seed<k>_<subset>_<variant>_<期間>.parquet  微調整モデル（その部分集合のレースだけ）
   seed<k>_global.pt                       全体モデルの重み（後で別の微調整を試すため）
+  seed<k>_global.json                     その重みを学習した設定（cfg・学習/ES の期間・外した列）。
+                                          同じ --name で読み直すときに今の設定と照合し、違えば止まる（記録の無い以前の .pt は警告だけ）
+  --smoke は .pt を読みも書きもしない
 期間: es（2024）/ 2025 / 2026（01-04〜10-18）/ late（2026-10-19〜11-08 と指定。結果があるのは 10-24〜11-01 の116レース。方向の確認だけ）
 """
 from __future__ import annotations
@@ -28,7 +31,6 @@ import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nnlib as L  # noqa: E402
-from run_nn import SEQX_COLS  # noqa: E402
 
 SPLIT = {"train": ("2014-01-01", "2023-12-31"), "es": ("2024-01-01", "2024-12-31"),
          "eval": {"2025": ("2025-01-01", "2025-12-31"), "2026": ("2026-01-04", "2026-10-18"),
@@ -47,34 +49,26 @@ def subset_masks(rows: pd.DataFrame, feats: pd.DataFrame) -> dict[str, np.ndarra
             "maiden": gt == 1, "small": fs <= 12}
 
 
-def load_seq(rows, feats, num, tr_m, log):
-    """run_nn.py の --seq --seqx（base）と同じ前処理。"""
-    seq = np.load(L.TABLE / "seq.npy").astype(np.float32)
-    v = seq[tr_m][..., 0] > 0.5
-    vals = seq[tr_m][v]
-    mu, sd = vals.mean(0), vals.std(0)
-    mu[0], sd[0] = 0.0, 1.0
-    sd[sd < 1e-6] = 1.0
-    valid = seq[..., :1] > 0.5
-    seq = np.where(valid, (seq - mu) / sd, 0.0).astype(np.float16)
-    seq[..., 0] = valid[..., 0]
-    race = rows["race_id"].to_numpy()
-    fld = {f"_fld_{c}": pd.Series(feats[c].to_numpy()).groupby(race).transform("mean").to_numpy()
-           for c in ("s_fig_best5", "f_pf_ewm", "h_jockey_ae", "o_str_mean3")}
-    xcols = SEQX_COLS + list(fld)
-    X = np.column_stack([feats[c].to_numpy(dtype=np.float32) if c in feats else fld[c]
-                         for c in xcols]).astype(np.float32)
-    lo, hi = np.nanpercentile(X[tr_m], [0.5, 99.5], axis=0)
-    Xc = np.clip(X, lo, hi)
-    mu, sd = np.nanmean(Xc[tr_m], 0), np.nanstd(Xc[tr_m], 0)
-    sd[~(sd > 1e-6)] = 1.0
-    Z = np.nan_to_num((Xc - mu) / sd).astype(np.float32)
-    src = np.load(L.TABLE / "seq_src.npy")
-    has = (src >= 0)[..., None]
-    ext = np.where(has, Z[np.maximum(src, 0)], 0.0).astype(np.float16)
-    seq = np.concatenate([seq, has.astype(np.float16), ext], axis=-1)
-    log(f"seq {seq.shape}")
-    return seq
+def load_seq(rows, feats, num, tr_m, log, drops=()):
+    """run_nn.py の --seq --seqx（base）と同じ前処理（nnlib.load_seq）。"""
+    return L.load_seq(rows, feats, tr_m, seqfile="seq", seqx=True, seqx_set="base", num=num, drops=drops, log=log)
+
+
+def ckpt_spec(drops) -> dict:
+    """全体モデルの重みを決める設定。読み直すときにこれが一致しなければ別のモデル。"""
+    return {"cfg": CFG, "train": list(SPLIT["train"]), "es": list(SPLIT["es"]), "drops": list(drops)}
+
+
+def check_ckpt(ck: Path, drops, log) -> None:
+    side = ck.with_suffix(".json")
+    if not side.exists():
+        log(f"注意: {ck.name} に学習時の設定の記録が無い（以前の実行）。照合せずに使う")
+        return
+    saved = json.loads(side.read_text(encoding="utf-8"))
+    want = json.loads(json.dumps(ckpt_spec(drops)))
+    if saved != want:
+        diff = sorted(k for k in set(saved) | set(want) if saved.get(k) != want.get(k))
+        raise SystemExit(f"{ck} は別の設定で学習した重み（違う項目: {diff}）。別の --name にするか、.pt を消してやり直す")
 
 
 def finetune(model, rb: L.RaceBatch, loss_name: str, seed: int, device, log, va=None):
@@ -90,6 +84,8 @@ def finetune(model, rb: L.RaceBatch, loss_name: str, seed: int, device, log, va=
         perm = torch.randperm(R, generator=gen)
         tot = 0.0
         for i in range(0, R, FT["bs"]):
+            if L.gpu_blocked():
+                raise L.Interrupted()
             b = perm[i:i + FT["bs"]]
             num, cat, mk = rb.num[b].to(device), rb.cat[b].to(device), rb.mask[b].to(device)
             rel, t3 = rb.rel[b].to(device), rb.top3[b].to(device)
@@ -151,7 +147,7 @@ def main():
     tr_m = L.year_mask(rows, *SPLIT["train"])
     es_m = L.year_mask(rows, *SPLIT["es"])
     prep = L.Prep(num, cat).fit(feats, tr_m)
-    seq = load_seq(rows, feats, num, tr_m, log)
+    seq = load_seq(rows, feats, num, tr_m, log, drops=drops)
     subs = {k: v for k, v in subset_masks(rows, feats).items() if k in [x for x in args.subsets.split(",") if x]}
     periods = {"es": SPLIT["es"], **SPLIT["eval"]}
     tr = L.make_races(rows, feats, prep, tr_m, seq)
@@ -175,7 +171,8 @@ def main():
         while True:
             L.wait_until_gpu_free(log)
             try:
-                if ck.exists():
+                if ck.exists() and not args.smoke:
+                    check_ckpt(ck, drops, log)
                     model = L.RaceModel(prep.n_num, prep.cat_sizes, cfg.d, cfg.layers, cfg.heads, cfg.dropout,
                                         attn=cfg.attn, seq_dim=tr.seq.shape[-1], seq_k=tr.seq.shape[-2],
                                         ds=cfg.ds, seq_layers=cfg.seq_layers).to(device)
@@ -183,7 +180,9 @@ def main():
                     log(f"seed {seed}: 全体モデルを {ck.name} から読み込み")
                 else:
                     model, best = L.train_model(cfg, prep, tr, es, device, log=log)
-                    torch.save(model.state_dict(), ck)
+                    if not args.smoke:      # 1エポックの重みを後の本番の実行に読ませない
+                        torch.save(model.state_dict(), ck)
+                        ck.with_suffix(".json").write_text(json.dumps(ckpt_spec(drops), indent=1), encoding="utf-8")
                 res = {"global": {p: save(out, f"seed{seed}_global_{p}", model, rb, device)
                                   for p, rb in evs.items()}}
                 for k in subs:

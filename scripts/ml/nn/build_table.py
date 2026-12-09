@@ -43,7 +43,10 @@ def main() -> None:
     df, _names, manifest = build.load(Path(os.environ.get("KEIBA_ML_DIR") or ML_DATA_DIR), None)
     print("dataset", manifest["dataset_id"], len(df), "rows", flush=True)
     mism = build.config_mismatches(manifest, config)
-    assert not mism, mism
+    if mism:
+        for m in mism:
+            print("データセットと設定が合わない:", m, file=sys.stderr)
+        raise SystemExit(2)
     train_start = date(2014, 1, 1)
     start = history_start(train_start, spec.stats_history(config))
     history = df[df["race_date"].dt.date >= start]
@@ -65,6 +68,8 @@ def main() -> None:
     frame = features.frame.loc[history.index].reset_index(drop=True)
     frame.to_parquet(OUT / "features.parquet", index=False)
     meta = {"dataset_id": manifest["dataset_id"], "run": str(RUN),
+            # 実際に使った調教の版（KEIBA_TRAINING_VERSION で差し替えたときは run の config と違う。空は CURRENT）
+            "training_version": raw["combined"].get("training_version", ""),
             "cat": list(features.cat_features), "num": list(features.num_features),
             "history_columns": list(history.columns),
             "checks": [{"name": c["name"], "status": c["status"]} for c in checks]}
