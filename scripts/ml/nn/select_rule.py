@@ -46,11 +46,11 @@ def rank_key() -> str:
     return "q" if os.environ.get("KEIBA_RANK_BY") == "q" else "z"
 
 
-def eh_from_scores(ps: list[pd.Series], rows: pd.DataFrame, keep_race=None) -> pd.DataFrame:
+def eh_from_scores(ps: list[pd.Series], rows: pd.DataFrame, keep_race=None, rank_by: str | None = None) -> pd.DataFrame:
     """種ごとの生の点数（index = rows の行番号）から、レースごとの上位3頭・的中数・eh_n を出す。
 
     rows は race_id / race_date / target_top3 / umaban を持つ表全体。keep_race（df → 馬ごとの bool）で
-    レースを絞れる（old_wf_rule.py の「結果の無い馬しかいないレースを除く」）。
+    レースを絞れる（old_wf_rule.py の「結果の無い馬しかいないレースを除く」）。rank_by（z / q）を省くと rank_key()。
     """
     idx = ps[0].index
     for p in ps[1:]:
@@ -66,7 +66,7 @@ def eh_from_scores(ps: list[pd.Series], rows: pd.DataFrame, keep_race=None) -> p
         df = df[keep_race(df, r)]
     df["qn"] = df["q"] * 3 / df.groupby("race")["q"].transform("sum")
     # 馬番は2桁の文字列（"01"〜"18"）なので、文字列の順でも数の順と同じ
-    df = df.sort_values(["race", rank_key(), "u"], ascending=[True, False, True], kind="mergesort")
+    df = df.sort_values(["race", rank_by or rank_key(), "u"], ascending=[True, False, True], kind="mergesort")
     top = df[df.groupby("race").cumcount() < 3]
     out = pd.DataFrame({"hits": top.groupby("race")["t"].sum(), "eh_n": top.groupby("race")["qn"].sum()})
     out["picks"] = top.groupby("race")["u"].agg(list).reindex(out.index)   # 上位3頭の馬番（並べた順）

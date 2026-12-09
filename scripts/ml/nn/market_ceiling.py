@@ -10,11 +10,18 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[3] / "data/market"
 
 
-def read_one_kubun(path: Path, cols: list[str], dtype: dict) -> pd.DataFrame:
-    """市場の版の CSV を読む。データ区分が1つだけであることを確かめる（混ざっていたら止まる。優先順位での選び方は未実装）。"""
+# 確定の区分（keiba.config の DATA_KUBUN_ODDS_PRIORITY / DATA_KUBUN_PAYOUT_PRIORITY）。オッズの 1〜3 は確定前
+ODDS_KUBUN = ("5", "4")
+PAYOUT_KUBUN = ("2", "1")
+
+
+def read_one_kubun(path: Path, cols: list[str], dtype: dict, allowed: tuple[str, ...]) -> pd.DataFrame:
+    """市場の版の CSV を読む。データ区分が1つだけで、確定の区分（allowed）であることを確かめる
+    （混ざっていたり確定前だったりしたら止まる。優先順位での選び方は未実装）。"""
     d = pd.read_csv(path, dtype={**dtype, "data_kubun": str}, usecols=cols + ["data_kubun"])
     kubun = sorted(d["data_kubun"].dropna().unique())
     assert len(kubun) == 1, f"{path.name}: データ区分が混ざっている {kubun}"
+    assert kubun[0] in allowed, f"{path.name}: 確定のデータ区分ではない {kubun}（使えるのは {allowed}）"
     return d.drop(columns="data_kubun")
 
 
@@ -22,7 +29,7 @@ def main():
     year = sys.argv[1] if len(sys.argv) > 1 else "2025"
     ver = (ROOT / "CURRENT").read_text().strip()
     d = read_one_kubun(ROOT / "versions" / ver / "odds_sanrenpuku.csv.gz", ["race_id", "combination", "odds"],
-                       {"race_id": str, "combination": str})
+                       {"race_id": str, "combination": str}, ODDS_KUBUN)
     assert not d.duplicated(["race_id", "combination"]).any(), "同じ組のオッズの行が重なっている"
     d = d[d["race_id"].str[:4] == year]
     d = d[d["race_id"].str[8:10].isin([f"{i:02d}" for i in range(1, 11)])]          # 中央の10場
@@ -35,7 +42,7 @@ def main():
     d["p"] = 1 / d["odds"]
     d["p"] /= d.groupby("race_id")["p"].transform("sum")
     pay = read_one_kubun(ROOT / "versions" / ver / "payouts.csv", ["race_id", "bet_type", "combination"],
-                         {"race_id": str, "combination": str})
+                         {"race_id": str, "combination": str}, PAYOUT_KUBUN)
     pay = pay[(pay["bet_type"] == "sanrenpuku") & pay["combination"].notna()]   # 特払・不成立の空の組番は勝ち組ではない
     assert not pay.duplicated().any(), "同じ組の払戻の行が重なっている"
     one = pay.groupby("race_id").size()

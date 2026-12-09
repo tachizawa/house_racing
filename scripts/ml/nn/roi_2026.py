@@ -24,11 +24,14 @@ MK = Path(__file__).resolve().parents[3] / "data/market"
 FWD_MK = Path(__file__).resolve().parents[3] / "data/_fwd_market"
 NN = L.TABLE
 FWD = L.TABLE.parent / "nn_fwd"
+PAYOUT_KUBUN = ("2", "1")   # keiba.config.DATA_KUBUN_PAYOUT_PRIORITY（HR は 2 = 月曜 > 1）
 RULES = {"馬体重あり": ("ft", "wf"), "前日条件": ("ftp", "wfp")}   # 約12% / 約5% / 約3% は目標 2.00 / 2.10 / 2.15（wf2019〜2023 で決めた閾値）
 
 
 def read_market(name: str, cols: list[str]) -> pd.DataFrame:
-    """払戻の版の CSV（元の版と、09-19 以降を足した data/_fwd_market の版）。データ区分が1つだけであることを確かめる。"""
+    """払戻の版の CSV（元の版と、09-19 以降を足した data/_fwd_market の版）。
+
+    データ区分が1つだけで、確定した払戻の区分（config.DATA_KUBUN_PAYOUT_PRIORITY の 2 / 1）であることを確かめる。"""
     ver = (MK / "CURRENT").read_text().strip()
     paths = [MK / "versions" / ver / name]
     extra = sorted((FWD_MK / "versions").glob(f"*/{name}"))
@@ -39,6 +42,7 @@ def read_market(name: str, cols: list[str]) -> pd.DataFrame:
         d = pd.read_csv(p, dtype=str, usecols=cols + ["data_kubun"])
         kubun = sorted(d["data_kubun"].dropna().unique())
         assert len(kubun) == 1, f"{p}: データ区分が混ざっている {kubun}（優先順位での選び方は未実装）"
+        assert kubun[0] in PAYOUT_KUBUN, f"{p}: 確定した払戻のデータ区分ではない {kubun}"
         # 重なるレースは元の版を使う
         out.append(d if not out else d[~d["race_id"].isin(set(out[0]["race_id"]))])
     return pd.concat(out, ignore_index=True)
@@ -73,9 +77,13 @@ def main():
             parts_.append(S.race_eh(f"runs/{run}/seed[0-2]_global_{period}"))
         d = pd.concat(parts_)
         assert not d.index.duplicated().any()
-        d = d[d.index.isin(pay_races)]
+        # 特払・不成立は払戻の行（組番）が無いことがあるので、払戻のあるレースに絞る前に見る
         odd = pr.reindex(d.index)[["fuseiritu", "tokubarai"]].notna().any(axis=1)
         assert not odd.any(), f"特払・不成立のレースがある（未対応）: {list(d.index[odd])[:5]}"
+        no_pay = d[~d.index.isin(pay_races)]
+        if len(no_pay):
+            print(f"  （払戻の無いレース {len(no_pay)}R を除く: {no_pay['date'].min():%m-%d}〜{no_pay['date'].max():%m-%d}）")
+        d = d[d.index.isin(pay_races)]
         back = [rid for rid, p in d["picks"].items() if set(p) & set(henkan.get(rid, []))]
         assert not back, f"選んだ馬に返還がある（未対応）: {back[:5]}"
         rows = []

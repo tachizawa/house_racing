@@ -56,7 +56,10 @@ def main():
         lo, hi = S.boot_day(s)
         per = s.groupby("year")["hits"].mean()
         # 分母は T を決められた年（選ばれたレースが0の年も 2.0 未満として数える）
-        print(f"合算 {len(s)}R {s['hits'].mean():.3f} [{lo:.3f}, {hi:.3f}] 2.0 以上 {(per >= 2.0).sum()}/{len(ruled)} 最小 {per.min():.3f}")
+        # 最小は選ばれたレースのある年の中で出し、0R の年は別に出す（0 で埋めると「全部外れた」と区別できない）
+        zero = [y for y in ruled if y not in per.index]
+        print(f"合算 {len(s)}R {s['hits'].mean():.3f} [{lo:.3f}, {hi:.3f}] 2.0 以上 {(per >= 2.0).sum()}/{len(ruled)} 最小 {per.min():.3f}"
+              + (f"（ほかに選ばれたレースなしの年 {zero}）" if zero else ""))
         t, _, _ = S.choose_t(allr, target)
         f = fwd[fwd["eh_n"] >= t]
         print(f"前向き（T {t:.4f}、2019〜2026 で決定） {len(f)}/{len(fwd)}R {f['hits'].mean() if len(f) else np.nan:.3f}")

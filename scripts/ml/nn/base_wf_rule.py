@@ -48,7 +48,8 @@ def main():
         # 分母は T を決められた年（選ばれたレースが0の年も 2.0 未満として数える）。T を決められない年は上に出している
         print(f"合算 {len(s)}R {s['hits'].mean():.3f} [{lo:.3f}, {hi:.3f}] 2.0 以上 {(per >= 2.0).sum()}/{len(ruled)}（T を決められた年）"
               f" 最小 {per.min():.3f}（{per.idxmin()}）"
-              f"  G1 {int((s['gt'] == 8).sum())}R")
+              + (f"（ほかに選ばれたレースなしの年 {[y for y in ruled if y not in per.index]}）" if len(per) < len(ruled) else "")
+              + f"  G1 {int((s['gt'] == 8).sum())}R")
 
 
 if __name__ == "__main__":

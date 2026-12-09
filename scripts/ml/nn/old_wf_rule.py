@@ -33,7 +33,8 @@ def year_eh(rows: pd.DataFrame, y: int, seeds) -> pd.DataFrame:
     for k in seeds:
         d = pd.read_parquet(WF / f"Y{y}_seed{k}.parquet")
         ps.append(d[d["variant"] == "global"].set_index("row")["score"].sort_index())
-    out = S.eh_from_scores(ps, rows, keep_race=_has_result_race)
+    # 上位3頭は常に z の順（この系統の結果はその並べ方で出した。KEIBA_RANK_BY に左右されない）
+    out = S.eh_from_scores(ps, rows, keep_race=_has_result_race, rank_by="z")
     out["year"] = y
     out["jyo"] = rows.groupby("race_id")["jyo_cd"].first().reindex(out.index)
     out["gt"] = rows.groupby("race_id")["grade_tier"].first().reindex(out.index)

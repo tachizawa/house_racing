@@ -2,7 +2,9 @@
 
 20261122T002314Z（base 20261108T122115Z、cutoff 2026-11-01）と同じ規則。
 base・recent は書き込みが完了した版であること（manifest の status）。調教日が空の行があれば止まる。
-<OUT_ID>.partial に書いてから名前を変えるので、途中で落ちても OUT_ID は残らない（.partial は次の実行で作り直す）。
+cutoff の前後に空白がないこと（base の最終日 ≥ cutoff の前日、recent の初日 ≤ cutoff）も確かめる。
+入力をすべて検査してから、実行ごとに別の一時ディレクトリ（<OUT_ID>.<乱数>.partial）に書いて名前を変える。
+失敗したら一時ディレクトリは消すので、OUT_ID も途中の物も残らない（同じ OUT_ID の並行実行は後から名前を変える方が失敗する）。
 
   python scripts/ml/nn/fwd_merge_training.py BASE_DIR RECENT_DIR OUT_ID [--cutoff 2026-11-01]
 """
@@ -13,7 +15,8 @@ import hashlib
 import json
 import shutil
 import sys
-from datetime import date, datetime, timezone
+import tempfile
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -43,11 +46,9 @@ def main():
     out = ROOT / "data/training/versions" / a.out_id
     if out.exists():
         ap.error(f"{out} は既にある")
-    tmp = out.with_name(out.name + ".partial")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True)
-    files, counts = [], {}
+    # 入力を先にすべて検査する（一時ディレクトリを作る前に止まる）
+    merged = {}
+    day_before = (cutoff - timedelta(days=1)).isoformat()
     for name, rec in [("slope.csv.gz", "HC"), ("wood.csv.gz", "WC")]:
         b = pd.read_csv(base / name, dtype=str)
         r = pd.read_csv(recent / name, dtype=str)
@@ -57,20 +58,36 @@ def main():
             blank = int(d["chokyo_date"].isna().sum())
             if blank:
                 raise SystemExit(f"{name}: {label} に調教日が空の行が {blank} 件ある（どちらの版にも入れられない）")
-        m = pd.concat([b[b["chokyo_date"] < a.cutoff], r[r["chokyo_date"] >= a.cutoff]], ignore_index=True)
+        if b["chokyo_date"].max() < day_before:
+            raise SystemExit(f"{name}: base の最終日 {b['chokyo_date'].max()} が cutoff の前日 {day_before} に届かない（間が抜ける）")
+        if r["chokyo_date"].min() > a.cutoff:
+            raise SystemExit(f"{name}: recent の初日 {r['chokyo_date'].min()} が cutoff {a.cutoff} より後（間が抜ける）")
+        merged[name] = (rec, pd.concat([b[b["chokyo_date"] < a.cutoff], r[r["chokyo_date"] >= a.cutoff]], ignore_index=True))
+        print(name, "base", (b["chokyo_date"] < a.cutoff).sum(), "recent", (r["chokyo_date"] >= a.cutoff).sum(),
+              "max date", merged[name][1]["chokyo_date"].max())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f"{a.out_id}.", suffix=".partial", dir=out.parent))
+    try:
+        write(tmp, out, merged, bm, a, base, recent)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    print("wrote", out)
+
+
+def write(tmp: Path, out: Path, merged: dict, bm: dict, a, base: Path, recent: Path) -> None:
+    files, counts = [], {}
+    for name, (rec, m) in merged.items():
         m.to_csv(tmp / name, index=False, compression="gzip")
         files.append({"name": name, "rows": len(m), "bytes": (tmp / name).stat().st_size,
                       "sha256": hashlib.sha256((tmp / name).read_bytes()).hexdigest()})
         counts[rec] = len(m)
-        print(name, "base", (b["chokyo_date"] < a.cutoff).sum(), "recent", (r["chokyo_date"] >= a.cutoff).sum(),
-              "max date", m["chokyo_date"].max())
     man = {**bm, "version_id": a.out_id, "fetched_at": datetime.now(timezone.utc).isoformat(), "option": "merged",
            "files": files, "record_counts": counts, "status": "complete",
            "merged_from": {"base": base.name, "recent": recent.name, "cutoff_date": a.cutoff,
                            "rule": "chokyo_date < cutoff は base、それ以降は recent（前向きの検証用。CURRENT は変えない）"}}
     (tmp / "manifest.json").write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.rename(out)
-    print("wrote", out)
+    tmp.rename(out)   # out が既にあれば失敗する（並行実行の後の方）
 
 
 if __name__ == "__main__":
