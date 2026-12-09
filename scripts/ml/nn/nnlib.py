@@ -439,7 +439,7 @@ def predict(model, rb: RaceBatch, device, bs: int = 1024) -> np.ndarray:
             wq = rb.wseq[sl].to(device) if rb.wseq is not None else None
             out.append(model(rb.num[sl].to(device), rb.cat[sl].to(device),
                              rb.mask[sl].to(device), sq, wq).float().cpu().numpy())
-    return np.concatenate(out)
+    return np.concatenate(out) if out else np.zeros((0, MAXH), np.float32)   # 空のレースの組
 
 
 @dataclass

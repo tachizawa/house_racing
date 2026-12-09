@@ -70,9 +70,12 @@ def main() -> None:
         if pd.Timestamp(args.train_end) >= pd.Timestamp(ev_start):
             ap.error("--train-end が評価期間と重なっている")
     out = L.TABLE / "runs" / args.name
-    other = out / ("summary.json" if args.final else "summary_final.json")
-    if other.exists():
-        ap.error(f"{out} には{'探索用' if args.final else ' --final'}の結果がある。seed<k>_es.parquet が上書きされるので別の --name にする")
+    # 探索用は seed<k>_2024、--final は seed<k>_2025 / _2026 を書く。もう一方の予測（途中で落ちた実行を含む）があれば止める
+    other = [f"seed*_{p}.parquet" for p in PERIODS["explore" if args.final else "final"]["eval"]]
+    found = [f.name for g in other for f in out.glob(g)]
+    if found:
+        ap.error(f"{out} には{'探索用' if args.final else ' --final'}の予測（{found[0]} など）がある。"
+                 "seed<k>_es.parquet が上書きされるので別の --name にする")
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "log.txt", "a", encoding="utf-8")
 
@@ -147,6 +150,7 @@ def main() -> None:
         for k, rb in {"es": es, **evs}.items():
             if k == "es" and es_in_train:
                 res[k] = float("nan")
+                (out / f"seed{seed}_es.parquet").unlink(missing_ok=True)   # 前の実行の ES の予測を残さない
                 continue
             sc = L.predict(model, rb, device)
             h = L.hits_at3(sc, rb.top3.numpy(), rb.mask.numpy())

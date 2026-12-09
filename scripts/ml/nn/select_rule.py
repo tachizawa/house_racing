@@ -167,13 +167,11 @@ def wf_table(prefix: str = "wf") -> pd.DataFrame:
     """<prefix>2019〜2023 の保存済みの予測（種0〜2）。常に元の表（MAIN）から読む。"""
     global _R
     saved = (L.TABLE, _R)
-    if L.TABLE != MAIN:
-        L.TABLE, _R = MAIN, None
+    L.TABLE, _R = MAIN, None        # 呼び出し側の行の読み置き（_R）がどの表のものでも使わない
     try:
         df = pd.concat([race_eh(f"runs/{prefix}{y}/seed[0-2]_global_test").assign(year=y) for y in WF_YEARS])
     finally:
-        if saved[0] != MAIN:
-            L.TABLE, _R = saved
+        L.TABLE, _R = saved
     bad = sorted(set(df["n_seeds"]) - {N_SEEDS})
     assert not bad, f"{prefix}: 種が {N_SEEDS} 本でない年がある（{bad}）"
     return df

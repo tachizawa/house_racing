@@ -40,12 +40,14 @@ def main():
     ap.add_argument("--t", default="", help="閾値を「名前=値,名前=値」で（--wf の代わり）")
     ap.add_argument("--tol", type=float, default=0.0, help="健全性の |差| の上限")
     args = ap.parse_args()
-    if args.drop_prefix and not (args.wf or args.t):
+    if args.drop_prefix and not (args.wf == "wfp" or args.t):
         ap.error("--drop-prefix のときは --wf wfp（前日条件の閾値）か --t を指定する")
     seed_ids = [int(s) for s in args.seeds.split(",")]
     if any(not 0 <= s <= 9 for s in seed_ids):
         ap.error("--seeds は 0〜9（集計で seed[...] の1文字の glob にする）")
     import select_rule as SR  # noqa: E402  （L.TABLE を差し替える前に読む。閾値は元の表の wf から出す）
+    if not args.t and len(set(seed_ids)) != SR.saved_rule(args.wf or "wf").get("n_seeds", SR.N_SEEDS):
+        ap.error("閾値は種3本の平均で決めた。--seeds は3本にするか、--t で閾値を与える")
     if args.t:
         th = {k: float(v) for k, v in (kv.split("=") for kv in args.t.split(","))}
     else:

@@ -11,7 +11,7 @@
   seed<k>_global.pt                       全体モデルの重み（後で別の微調整を試すため）
   seed<k>_global.json                     その重みを学習した設定（cfg・学習/ES の期間・外した列）。
                                           同じ --name で読み直すときに今の設定と照合し、違えば止まる（記録の無い以前の .pt は警告だけ）
-  --smoke は .pt を読みも書きもしない
+  --smoke は .pt を読みも書きもせず、出力は runs/<name>_smoke/ に書く（本番の予測を1エポックの値で上書きしない）
 期間: es（2024）/ 2025 / 2026（01-04〜10-18）/ late（2026-10-19〜11-08 と指定。結果があるのは 10-24〜11-01 の116レース。方向の確認だけ）
 """
 from __future__ import annotations
@@ -130,7 +130,7 @@ def main():
         SPLIT["eval"] = {"test": (f"{y}-01-01", f"{y}-12-31")}
     if args.smoke:
         CFG["epochs"], FT["epochs"] = 1, 1
-    out = L.TABLE / "runs" / args.name
+    out = L.TABLE / "runs" / (f"{args.name}_smoke" if args.smoke else args.name)
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "log.txt", "a", encoding="utf-8")
 
