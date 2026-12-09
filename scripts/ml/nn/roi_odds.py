@@ -417,11 +417,19 @@ def blind(count_only: bool):
     if count_only:
         return
     prev = [json.loads(x) for x in LOG.read_text(encoding="utf-8").splitlines()] if LOG.exists() else []
-    if any(p["rule"] == rule["name"] for p in prev) and "--rerun-reason" not in sys.argv:
-        raise SystemExit("この規則は盲検 A に当て済み")
+    # 盲検 A は一度だけ。名前・規則のハッシュ・盲検の期間のどれかが過去の実行と同じなら、理由の文を付けたときだけ再実行（理由は記録に残す）
+    digest = hashlib.sha256(raw).hexdigest()
+    reason = sys.argv[sys.argv.index("--rerun-reason") + 1] if "--rerun-reason" in sys.argv else None
+    used = any(p["rule"] == rule["name"] or p.get("rule_sha256") == digest or p.get("blind_period", rule["blind_period"]) == rule["blind_period"]
+               for p in prev)
+    if used and not (reason and reason.strip() and not reason.startswith("--")):
+        raise SystemExit("盲検 A は当て済み。再実行は --rerun-reason \"理由\" を付ける")
+    inputs = {n: hashlib.sha256((OUT / n).read_bytes()).hexdigest()[:16] for n in ["dev.parquet", "blind_x.parquet", "blind_y.parquet"]}
+    inputs["pre.parquet"] = hashlib.sha256(PRE.read_bytes()).hexdigest()[:16]
     r = score(s, pd.read_parquet(OUT / "blind_y.parquet"))
     clean = lambda d: {k: (float(v) if isinstance(v, (float, np.floating)) else v) for k, v in d.items()}  # noqa: E731
-    out = {"at": datetime.now(timezone.utc).isoformat(), "rule": rule["name"], "rule_sha256": hashlib.sha256(raw).hexdigest(),
+    out = {"at": datetime.now(timezone.utc).isoformat(), "rule": rule["name"], "rule_sha256": digest, "rerun_reason": reason,
+           "blind_period": rule["blind_period"], "inputs_sha256_16": inputs,
            "coef": w, "info": info, "main": clean(r["main"]), "with_extra": clean(r["with_extra"]),
            "by_year": {k: clean(v) for k, v in r["by_year"].items()}}
     with LOG.open("a", encoding="utf-8") as f:
