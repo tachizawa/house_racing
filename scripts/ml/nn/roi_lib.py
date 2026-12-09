@@ -3,8 +3,9 @@
 予測（種0〜2 の平均。どれも、その期間を学習・early stopping に使っていない）:
   2019〜2024  data/ml/explore/nn/runs/wf<Y>/seed[0-2]_global_test   （学習 〜Y-2、early stopping Y-1）
   2025        data/ml/explore/nn/runs/ft_final/seed[0-2]_global_2025 （学習 〜2023、early stopping 2024）
-  2026        同 global_2026（01-04〜10-18）と global_late（10-19〜11-08）
-  11-09〜     data/ml/explore/nn_fwd/runs/fwd_ft_final/seed[0-2]_global_fwd
+  2026        同 global_2026（01-04〜10-18）と global_late（区間は 10-19〜11-08、レースがあるのは 10-24〜11-01）
+  11-07〜     data/ml/explore/nn_fwd/runs/fwd_ft_final/seed[0-2]_global_fwd（11-07〜12-06）
+障害戦は予測の表に無い（平地だけ）。
 払戻: data/market の CURRENT（2021-09〜2026-09）と data/_fwd_market の最新の版（09-19〜12-06。重なるレースは元の版）。
 
 返還（取消・除外。payout_races.csv の henkan_umaban）: 返還された馬を含む券は購入額 0・払戻 0（買わなかったのと同じ）。
@@ -71,6 +72,12 @@ def horse_table(preday: bool = False) -> pd.DataFrame:
     h["fs"] = h.groupby("race_id")["umaban"].transform("size")
     h["eh_n"] = h["qn"].where(h["rk"] <= 3, 0).groupby(h["race_id"]).transform("sum")
     return h
+
+
+def market_versions() -> list[str]:
+    """読む払戻の版（data/market の CURRENT と data/_fwd_market の最新の版）。実行の記録に残す。"""
+    fwd = sorted(p.name for p in (FWD_MK / "versions").iterdir() if p.is_dir())[-1:]
+    return [f"market/{(MK / 'CURRENT').read_text().strip()}"] + [f"_fwd_market/{v}" for v in fwd]
 
 
 def _read_market(name: str, cols: list[str]) -> pd.DataFrame:

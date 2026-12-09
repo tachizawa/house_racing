@@ -19,13 +19,27 @@ RULE = R.MAIN / "roi_rule.json"
 LOG = R.MAIN / "roi_final_runs.jsonl"
 
 
+def semantic_key(rule: dict) -> str:
+    return json.dumps({k: rule[k] for k in ("name", "threshold", "min_field", "test_period")}, sort_keys=True)
+
+
+def prediction_hashes() -> dict[str, str]:
+    out = {}
+    for table, run, period, _ in R.SOURCES:
+        for f in sorted((table / run).glob(f"seed[0-2]_global_{period}.parquet")):
+            out[str(f.relative_to(R.ROOT)).replace("\\", "/")] = hashlib.sha256(f.read_bytes()).hexdigest()[:16]
+    return out
+
+
 def main():
     raw = RULE.read_bytes()
     rule = json.loads(raw)
     digest = hashlib.sha256(raw).hexdigest()
     reason = sys.argv[sys.argv.index("--rerun-reason") + 1] if "--rerun-reason" in sys.argv else None
     prev = [json.loads(x) for x in LOG.read_text(encoding="utf-8").splitlines()] if LOG.exists() else []
-    if any(p["rule_sha256"] == digest for p in prev) and not reason:
+    # 空白などの書き換えで通らないよう、ファイルのハッシュに加えて意味のある項目（名前・閾値・頭数・期間）でも照合する
+    key = semantic_key(rule)
+    if any(p["rule_sha256"] == digest or p.get("rule_key") == key or p.get("rule") == rule["name"] for p in prev) and not reason:
         raise SystemExit("この規則はテスト期間に当て済み。再実行は --rerun-reason を付ける")
     a, b = rule["test_period"]
     h = R.horse_table()
@@ -42,7 +56,8 @@ def main():
         m = (s["date"].dt.year == y).to_numpy()
         dy = R.roi_ci(cost[m], ret[m], s["date"].to_numpy()[m], n_boot=10000, seed=0)
         by_year[int(y)] = {k: (round(float(v), 4) if isinstance(v, float) else v) for k, v in dy.items()}
-    out = {"at": datetime.now(timezone.utc).isoformat(), "rule": rule["name"], "rule_sha256": digest, "rerun_reason": reason,
+    out = {"at": datetime.now(timezone.utc).isoformat(), "rule": rule["name"], "rule_sha256": digest, "rule_key": key,
+           "rerun_reason": reason, "market_versions": R.market_versions(), "predictions_sha256_16": prediction_hashes(),
            "period": [str(s["date"].min().date()), str(s["date"].max().date())], "races_in_period": int(h["race_id"].nunique()),
            "refunded_tickets": int((cost == 0).sum()),
            **{k: (round(float(v), 4) if isinstance(v, float) else v) for k, v in d.items()},
