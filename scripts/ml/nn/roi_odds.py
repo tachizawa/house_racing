@@ -419,7 +419,8 @@ def blind(count_only: bool):
     prev = [json.loads(x) for x in LOG.read_text(encoding="utf-8").splitlines()] if LOG.exists() else []
     # 盲検 A は一度だけ。名前・規則のハッシュ・盲検の期間のどれかが過去の実行と同じなら、理由の文を付けたときだけ再実行（理由は記録に残す）
     digest = hashlib.sha256(raw).hexdigest()
-    reason = sys.argv[sys.argv.index("--rerun-reason") + 1] if "--rerun-reason" in sys.argv else None
+    i = sys.argv.index("--rerun-reason") if "--rerun-reason" in sys.argv else -1
+    reason = sys.argv[i + 1] if 0 <= i < len(sys.argv) - 1 else None
     used = any(p["rule"] == rule["name"] or p.get("rule_sha256") == digest or p.get("blind_period", rule["blind_period"]) == rule["blind_period"]
                for p in prev)
     if used and not (reason and reason.strip() and not reason.startswith("--")):
