@@ -65,6 +65,23 @@ def test_known_horse_without_recent_workout_counts_zero():
     assert np.isnan(out.loc[3, "t_oi_z"])
 
 
+def test_known_horse_is_decided_by_workouts_before_race_day():
+    # 記録がレースの日より後だけの馬は「まだ記録が無い」= 欠損（0 ではない）
+    rows = BASE + [("D", "2024-05-05", 0.1), ("D", "2024-05-20", 0.2)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    count_cols = ["t_n_7", "t_n_14", "t_n_30", "t_n_60", "t_n_14_slope", "t_n_14_wood"]
+    assert out.loc[3, count_cols].isna().all()
+    # 前日の記録があれば本数が入る
+    rows = BASE + [("D", "2024-05-04", 0.1)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    assert out.loc[3, "t_n_7"] == 1 and out.loc[3, "t_n_60"] == 1
+    assert out.loc[3, "t_n_14_slope"] == 1 and out.loc[3, "t_n_14_wood"] == 0
+    # 60 日より前だけなら 0
+    rows = BASE + [("D", "2024-01-01", 0.1)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    assert (out.loc[3, count_cols] == 0).all()
+
+
 def test_trainer_mean_uses_only_earlier_days():
     rows = BASE + [("E", "2024-04-30", -2.0), ("F", "2024-05-08", -2.5)]
     runners = pd.concat([RUNNERS, _runners([("R0", "2024-05-04", "E", "T1"),

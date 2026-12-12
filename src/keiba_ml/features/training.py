@@ -153,10 +153,13 @@ def training_features(df: pd.DataFrame, workouts: pd.DataFrame) -> pd.DataFrame:
     keys = w_code.astype(np.int64) * base + w_day
     order = np.argsort(keys, kind="mergesort")
     keys = keys[order]
-    known = q_code >= 0
     q_key = q_code.astype(np.int64) * base + q_day
     # hi は「レース当日の 0 件目」= 前日までの調教だけ
-    hi = np.where(known, np.searchsorted(keys, q_key, side="left"), 0)
+    hi = np.where(q_code >= 0, np.searchsorted(keys, q_key, side="left"), 0)
+    # 記録が「レースの日より前に」1本でもある馬だけを既知とする（as-of。後の記録で 0 を入れない）
+    first = np.searchsorted(keys, q_code.astype(np.int64) * base, side="left")
+    known = (q_code >= 0) & (hi > first)
+    hi = np.where(known, hi, 0)
     lo = np.where(known, np.searchsorted(keys, q_key - LONG_LOOKBACK_DAYS, side="left"), 0)
     rows, picks = _expand(lo, hi)
     idx = order[picks]
@@ -176,7 +179,7 @@ def training_features(df: pd.DataFrame, workouts: pd.DataFrame) -> pd.DataFrame:
     for kind, name in ((0, "slope"), (1, "wood")):
         out[f"t_n_14_{name}"] = recent[recent["kind"] == kind].groupby("row").size()
     count_cols = [c for c in out.columns if c.startswith("t_n_")]
-    # 調教の記録が1本でもある馬だけ 0 を入れる（馬が記録に無い = 欠損のまま）
+    # 調教の記録がレースの日より前に1本でもある馬だけ 0 を入れる（それ以外 = 欠損のまま）
     filled = out[count_cols].fillna(0.0).to_numpy(dtype=float)
     filled[~known] = np.nan
     out[count_cols] = filled
