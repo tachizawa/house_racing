@@ -129,3 +129,46 @@ def test_render_picks_and_notes():
     assert "取消は 2026-12-10 10:00".replace("12-10", "12-12") in s
     assert "取消の反映は未確認" in s and "対象外" in s
     assert "取消の反映は未確認" not in LL.render(_render_base(picks=pk))
+
+
+# ---- モデルの採用・戻し ----
+DEFAULT = {"id": "ftp_final", "t_main": 1.7937591075897217, "t_sub": 1.95, "note": "x"}
+
+
+def _write_model(root, mid, note=""):
+    p = root / "models" / mid / "model.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(__import__("json").dumps({"id": mid, "note": note}), encoding="utf-8")
+
+
+def test_active_defaults_to_ftp_final(tmp_path):
+    m = LL.active_model(tmp_path, default=DEFAULT)
+    assert m["id"] == "ftp_final" and m["t_main"] == pytest.approx(1.7937591075897217)
+    assert (tmp_path / "active.json").exists()
+
+
+def test_adopt_and_rollback(tmp_path):
+    LL.active_model(tmp_path, default=DEFAULT)
+    _write_model(tmp_path, "cand1")
+    LL.adopt(tmp_path, "cand1", reason="test")
+    assert LL.active_model(tmp_path)["id"] == "cand1"
+    assert LL.rollback(tmp_path) == "ftp_final"
+    assert LL.active_model(tmp_path)["id"] == "ftp_final"
+    assert len((tmp_path / "history.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_adopt_unknown_and_smoke(tmp_path):
+    LL.active_model(tmp_path, default=DEFAULT)
+    with pytest.raises(ValueError):
+        LL.adopt(tmp_path, "nope", reason="x")
+    _write_model(tmp_path, "sm", note="smoke test")
+    with pytest.raises(ValueError):
+        LL.adopt(tmp_path, "sm", reason="x")
+    LL.adopt(tmp_path, "sm", reason="x", force=True)
+    assert LL.active_model(tmp_path)["id"] == "sm"
+
+
+def test_rollback_without_history(tmp_path):
+    LL.active_model(tmp_path, default=DEFAULT)
+    with pytest.raises(ValueError):
+        LL.rollback(tmp_path)

@@ -140,3 +140,99 @@ def render(result: dict) -> str:
     if hits is not None:
         lines += ["", f"的中: {hits}"]
     return "\n".join(lines) + "\n"
+
+
+# ---- モデルの採用・戻し (Task 7) ----
+import json as _json  # noqa: E402
+import os as _os  # noqa: E402
+from datetime import datetime as _dt, timezone as _tz  # noqa: E402
+
+_DEFAULT_ID = "ftp_final"
+
+
+def _default_root() -> Path:
+    return Path(__file__).resolve().parents[3] / "data" / "ml" / "live"
+
+
+def _now() -> str:
+    return _dt.now(_tz.utc).isoformat(timespec="seconds")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    _os.replace(tmp, path)
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    _atomic_write(path, _json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def model_path(root: Path, model_id: str) -> Path:
+    return Path(root) / "models" / model_id / "model.json"
+
+
+def load_model(root: Path, model_id: str) -> dict:
+    p = model_path(root, model_id)
+    if not p.exists():
+        raise ValueError(f"モデル {model_id!r} の記録が無い: {p}")
+    return _json.loads(p.read_text(encoding="utf-8"))
+
+
+def list_models(root: Path = None) -> list[str]:
+    root = Path(root) if root is not None else _default_root()
+    d = root / "models"
+    return sorted(p.parent.name for p in d.glob("*/model.json")) if d.exists() else []
+
+
+def _active_id(root: Path) -> str | None:
+    p = root / "active.json"
+    return _json.loads(p.read_text(encoding="utf-8"))["id"] if p.exists() else None
+
+
+def active_model(root: Path = None, default: dict | None = None) -> dict:
+    """採用中のモデルの model.json。active.json が無ければ default（既定 ftp_final の雛形）を書いて採用する。
+    default は data/ を読まずに済ませたいテスト用の差し込み口。"""
+    root = Path(root) if root is not None else _default_root()
+    cur = _active_id(root)
+    if cur is None:
+        if default is None:
+            raise ValueError("active.json が無く、既定のモデルの雛形も渡されていない")
+        rec = dict(default)
+        if not model_path(root, rec["id"]).exists():
+            _write_json(model_path(root, rec["id"]), rec)
+        _write_json(root / "active.json", {"id": rec["id"], "adopted_at": _now(), "reason": "initial default"})
+        return load_model(root, rec["id"])
+    return load_model(root, cur)
+
+
+def adopt(root: Path, model_id: str, reason: str, force: bool = False) -> None:
+    """model_id を採用する。history.jsonl に1行足し、active.json を書き換える。
+    未知の id は ValueError。note に "smoke" を含むモデルは force=True でないと拒む。"""
+    root = Path(root)
+    m = load_model(root, model_id)
+    if "smoke" in str(m.get("note") or "") and not force:
+        raise ValueError(f"モデル {model_id!r} は smoke 用（note に smoke）。採用するなら force=True / --force")
+    prev = _active_id(root)
+    at = _now()
+    hist = root / "history.jsonl"
+    hist.parent.mkdir(parents=True, exist_ok=True)
+    with hist.open("a", encoding="utf-8") as f:
+        f.write(_json.dumps({"at": at, "from": prev, "to": model_id, "reason": reason}, ensure_ascii=False) + "\n")
+    _write_json(root / "active.json", {"id": model_id, "adopted_at": at, "reason": reason})
+
+
+def rollback(root: Path) -> str:
+    """直前の採用の `from` に戻す（= adopt(その id, reason="rollback")）。戻した id を返す。
+    履歴が無い・戻り先が無いときは ValueError。戻したこと自体も履歴に残るので、続けて rollback すると行き来する。"""
+    root = Path(root)
+    hist = root / "history.jsonl"
+    lines = [ln for ln in hist.read_text(encoding="utf-8").splitlines() if ln.strip()] if hist.exists() else []
+    if not lines:
+        raise ValueError("履歴が無いので戻せない")
+    prev = _json.loads(lines[-1]).get("from")
+    if not prev:
+        raise ValueError("戻り先のモデルが履歴に無い")
+    adopt(root, prev, reason="rollback", force=True)
+    return prev

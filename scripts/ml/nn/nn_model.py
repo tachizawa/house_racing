@@ -1,0 +1,68 @@
+﻿"""モデルの採用・戻し。使い方: nn_model.py show | list | adopt <id> --reason "..." [--force] | rollback"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import live_lib as LL  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+def default_ftp_final_record() -> dict:
+    """既定モデル ftp_final の model.json の雛形。T は select_rule から一度だけ計算して固定値で書く（data/ を読む）。"""
+    import select_rule as SR
+    return {
+        "id": "ftp_final",
+        "seeds": [0, 1, 2],
+        "weights": {str(k): f"data/ml/explore/nn/runs/ftp_final/seed{k}_global.pt" for k in (0, 1, 2)},
+        "ref_2025": {str(k): f"data/ml/live/models/ftp_final/ref2025_seed{k}.parquet" for k in (0, 1, 2)},
+        "drops": list(LL.PREDAY_DROP),
+        "t_main": SR.saved_rule("wfp")["T"],
+        "t_sub": SR.thresholds("wfp")[2.10],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "base": None,
+        "fit_range": None,
+        "note": "前日条件（馬体重・当日の馬場状態の16列なし）。学習 2014〜2023 / ES 2024",
+    }
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", type=Path, default=REPO / "data" / "ml" / "live")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("show")
+    sub.add_parser("list")
+    a = sub.add_parser("adopt")
+    a.add_argument("id")
+    a.add_argument("--reason", required=True)
+    a.add_argument("--force", action="store_true")
+    sub.add_parser("rollback")
+    args = ap.parse_args(argv)
+    root = args.root
+    try:
+        if args.cmd == "show":
+            default = None if (root / "active.json").exists() else default_ftp_final_record()
+            print(json.dumps(LL.active_model(root, default=default), ensure_ascii=False, indent=2))
+        elif args.cmd == "list":
+            cur = (json.loads((root / "active.json").read_text(encoding="utf-8"))["id"]
+                   if (root / "active.json").exists() else None)
+            for i in LL.list_models(root):
+                print(("* " if i == cur else "  ") + i)
+        elif args.cmd == "adopt":
+            LL.adopt(root, args.id, args.reason, force=args.force)
+            print(f"採用: {args.id}")
+        else:
+            print(f"戻した: {LL.rollback(root)}")
+    except ValueError as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
