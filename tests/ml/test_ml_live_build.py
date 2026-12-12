@@ -112,6 +112,24 @@ def test_find_reusable_rules(tmp_path):
     assert LB.find_reusable(only, day, True) is None
 
 
+def test_build_reuse_false_ignores_reusable_build(tmp_path, monkeypatch):
+    # nn_picks --rebuild は reuse=False で呼ぶ。再利用できる build があっても新しく作ること（レビュー I-1）
+    ok = _build(tmp_path, "20261212T110000Z")
+    monkeypatch.setattr(LB, "BUILDS", tmp_path)
+    made = []
+
+    class FakeBuilder:
+        def __init__(self, day, *, dedupe, race_version, training_version):
+            made.append((day, dedupe, race_version))
+
+        def execute(self):
+            return tmp_path / "new"
+    monkeypatch.setattr(LB, "Builder", FakeBuilder)
+    assert LB.build("2026-12-13", dedupe=True, reuse=True) == ok and made == []
+    assert LB.build("2026-12-13", dedupe=True, reuse=False) == tmp_path / "new"
+    assert made == [(date(2026, 12, 13), True, None)]
+
+
 def test_select_prune_and_prune_scope(tmp_path):
     names = ["20261201T000000Z", "20261202T000000Z_nodedupe", "20261203T000000Z", "20261204T000000Z",
              "other", "20261205T000000Z"]
