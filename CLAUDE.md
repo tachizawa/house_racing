@@ -376,7 +376,7 @@ Phase 2（血統モデル）。**2026-10-19 に実データで端から端まで
   - 上乗せが無かった実験のスクリプト（上に名前の出る `run_cb_sub.py`・`old_venue_rule.py`・`run_mkt.py`・`market_mix.py` など計23本）は削除した。
     結果は `docs/ml/nn_results_20261120.md` に残す。`nnlib.py` の損失 `pl+bce+mkt` は `run_mkt.py` 用で、今は使われない
 - **日付を指定して NN で「平均2頭」のレースを出す（2026-12-12、スキル `.claude/skills/nn-race-picks`、設計 `docs/superpowers/specs/2026-12-12-nn-race-picker-design.md`、受け入れ `docs/ml/live_accept_20261212.md`）**:
-  `scripts/ml/nn/nn_picks.py --date D [--rebuild]`（保存があれば数秒、無ければ約25〜30分。終了コード 0 正常 / 1 作成失敗 / 2 検査失敗）、
+  `scripts/ml/nn/nn_picks.py --date D [--rebuild]`（保存があれば数秒、無ければ約25〜30分。終了コード 0 正常 / 1 作成失敗・引数の誤り / 2 検査失敗。`--build DIR` は保存を使わず指定の build から予測）、
   `nn_candidate.py --build DIR`（候補のファインチューニングと `report.md`）、`nn_model.py show|list|adopt|rollback`。採用は所有者が明示したときだけ
   - 出力は `data/ml/live/`: `builds/`（取り込み・表・予測）・`picks/<YYYYMMDD>/`（`.json` と `.md`、status ok だけ再利用）・`models/<id>/`（`ref2025_seed{k}.parquet` は CPU の2025年予測で毎回の健全性検査の基準）・`candidates/<id>/report.md`・`active.json`（採用中。今は `ftp_final`）・`history.jsonl`
   - **調教の重複除去は `make_date` 以外の生の全列で判定する**（`training.load_workouts`、キャッシュ `workouts_v4_`）。最初の実装は使う列に絞った後で判定していて、
