@@ -61,7 +61,7 @@ def main() -> None:
 
     keep = [c for c in ["race_id", "race_date", "umaban", "ketto_num", "has_result",
                         "target_top3", "result_rank", "field_size", "track_kind", "jyo_cd",
-                        "kyori_m", "odds", "tansho_odds", "ninki"] if c in history.columns]
+                        "kyori_m", "odds", "tansho_odds", "ninki", "bamei"] if c in history.columns]
     rows = history[keep].copy()
     rows["relevance"] = relevance(history)
     rows.reset_index(drop=True).to_parquet(OUT / "rows.parquet", index=False)

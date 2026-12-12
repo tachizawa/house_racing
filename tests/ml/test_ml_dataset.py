@@ -116,6 +116,23 @@ def test_load_raw_keeps_corrections_older_than_a_later_versions_fromdate(tmp_pat
     assert races.attrs["dropped_before_fromdate"] == {"cutoff": "19860101", "races": 0}
 
 
+def test_live_scratched_dropped():
+    """出馬表（結果なし）の行でも、取消・除外（1/2/3）の馬は抜き、頭数は走る馬だけで数える。"""
+    races = _races({"race_id": RID, "data_kubun": "2"})
+    runners = _runners(
+        {"race_id": RID, "umaban": "01", "ketto_num": "2020100001", "data_kubun": "2",
+         "result_kakutei_jyuni": "", "result_ijyo_cd": "0"},
+        {"race_id": RID, "umaban": "02", "ketto_num": "2020100002", "data_kubun": "2",
+         "result_kakutei_jyuni": "", "result_ijyo_cd": "1"},
+        {"race_id": RID, "umaban": "03", "ketto_num": "2020100003", "data_kubun": "2",
+         "result_kakutei_jyuni": "", "result_ijyo_cd": "0"},
+    )
+    df = build_runners(races, runners, data=DataConfig(), codes_config=CodeConfig())
+    assert not df["has_result"].any()
+    assert list(df["umaban"]) == ["01", "03"]
+    assert set(df["field_size"]) == {2}
+
+
 def test_build_runners_entry_only_rows_have_no_target():
     races = _races({"race_id": RID, "data_kubun": "2"})
     runners = _runners({"race_id": RID, "data_kubun": "2", "result_kakutei_jyuni": "",

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -50,11 +51,21 @@ def _day_z(values: pd.Series, keys: list[pd.Series]) -> pd.Series:
     return z.where(n >= MIN_DAY_GROUP).clip(-4.0, 4.0)
 
 
-def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame) -> pd.DataFrame:
-    """2種類の調教を1つの表にして z 値を足す。列: ketto_num, day(datetime), kind(0坂路/1ウッド), ..."""
+def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame, *,
+                       dedupe: bool = False) -> pd.DataFrame:
+    """2種類の調教を1つの表にして z 値を足す。列: ketto_num, day(datetime), kind(0坂路/1ウッド), ...
+
+    ``dedupe`` なら、生の行（データ区分 0 を除いた後）で ``make_date`` 以外の渡された全列が一致する行を
+    z 値の前に1つにする。JV-Link からは同じ調教が作成日だけ変えて何度も届くことがあり（2026-12-12 の実測では
+    調教日が 2026-11 以降の行だけ。live の統合版で 11-01 以降の約14%）、本数の特徴量（``t_n_14`` など）を膨らませる。**判定には生の全列（調教時刻・各ハロンの
+    ラップを含む）を渡すこと。** 使う列だけに絞った後で判定すると、時計の無い別々の調教
+    （同じ日の 07:00 と 07:15 など）を同じ行とみなして消す（2026-12-12 のレビュー I-4）。
+    """
     frames = []
     for kind, raw in ((0, slope), (1, wood)):
         d = raw[raw["data_kubun"].astype(str) != "0"].copy()
+        if dedupe:
+            d = d.drop_duplicates(subset=[c for c in d.columns if c != "make_date"])
         course = d["course"].astype(str) if kind else pd.Series("S", index=d.index)
         day = pd.to_datetime(d["chokyo_date"])
         tresen = d["tresen_kubun"].astype(str)
@@ -79,18 +90,39 @@ def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
 
 
+def _read_raw(path: Path, columns: list[str], dedupe: bool) -> pd.DataFrame:
+    """調教の CSV を読む。除かないときは使う列だけ。除くときは重複の判定のため make_date 以外の全列も読む
+    （使う列は従来どおり str、判定にだけ使う列はメモリを抑えるため category）。"""
+    if not dedupe:
+        return pd.read_csv(path, dtype=str, usecols=columns)
+    header = pd.read_csv(path, nrows=0).columns
+    extra = [c for c in header if c not in columns and c != "make_date"]
+    dtype = {**{c: str for c in columns}, **{c: "category" for c in extra}}
+    return pd.read_csv(path, dtype=dtype, usecols=[c for c in header if c != "make_date"])
+
+
 def load_workouts(version: str = "", *, data_dir: Path = TRAINING_DATA_DIR,
-                  cache_dir: Path | None = None) -> pd.DataFrame:
-    """調教の版を読む。作り直しは数分かかるので data/ml/cache に版ごとに残す。"""
+                  cache_dir: Path | None = None, dedupe: bool | None = None) -> pd.DataFrame:
+    """調教の版を読む。作り直しは数分かかるので data/ml/cache に版ごとに残す。
+
+    ``dedupe=None`` は環境変数 ``KEIBA_TRAINING_DEDUPE`` に従う（``"1"`` のときだけ重複を除く。
+    **未設定は除かない** ＝ 総合モデル（CatBoost、``combined.py``・``registry.py``）はこの部品を入れる前と同じ）。
+    ``live_build.py`` は全段の環境に ``"1"`` か ``"0"`` を明示する。
+    除くときは ``make_date`` 以外の生の全列で判定し、その後で使う列に絞る。
+    キャッシュの名前は除くとき ``workouts_v4_``（使う列だけで判定していた誤りの ``v3`` は読まない）、
+    除かないとき従来の ``workouts_v2_``。
+    """
+    if dedupe is None:
+        dedupe = os.environ.get("KEIBA_TRAINING_DEDUPE", "0").strip() == "1"
     version = version or _current_version(data_dir)
     cache_dir = cache_dir or ML_DATA_DIR / "cache"
-    cached = cache_dir / f"workouts_v2_{version}.parquet"
+    cached = cache_dir / f"workouts_{'v4' if dedupe else 'v2'}_{version}.parquet"
     if cached.exists():
         return pd.read_parquet(cached)
     folder = data_dir / "versions" / version
-    slope = pd.read_csv(folder / "slope.csv.gz", dtype=str, usecols=_SLOPE_COLUMNS)
-    wood = pd.read_csv(folder / "wood.csv.gz", dtype=str, usecols=_WOOD_COLUMNS)
-    table = normalize_workouts(slope, wood)
+    slope = _read_raw(folder / "slope.csv.gz", _SLOPE_COLUMNS, dedupe)
+    wood = _read_raw(folder / "wood.csv.gz", _WOOD_COLUMNS, dedupe)
+    table = normalize_workouts(slope, wood, dedupe=dedupe)
     cache_dir.mkdir(parents=True, exist_ok=True)
     table.to_parquet(cached, index=False)
     return table
@@ -139,10 +171,13 @@ def training_features(df: pd.DataFrame, workouts: pd.DataFrame) -> pd.DataFrame:
     keys = w_code.astype(np.int64) * base + w_day
     order = np.argsort(keys, kind="mergesort")
     keys = keys[order]
-    known = q_code >= 0
     q_key = q_code.astype(np.int64) * base + q_day
     # hi は「レース当日の 0 件目」= 前日までの調教だけ
-    hi = np.where(known, np.searchsorted(keys, q_key, side="left"), 0)
+    hi = np.where(q_code >= 0, np.searchsorted(keys, q_key, side="left"), 0)
+    # 記録が「レースの日より前に」1本でもある馬だけを既知とする（as-of。後の記録で 0 を入れない）
+    first = np.searchsorted(keys, q_code.astype(np.int64) * base, side="left")
+    known = (q_code >= 0) & (hi > first)
+    hi = np.where(known, hi, 0)
     lo = np.where(known, np.searchsorted(keys, q_key - LONG_LOOKBACK_DAYS, side="left"), 0)
     rows, picks = _expand(lo, hi)
     idx = order[picks]
@@ -162,7 +197,7 @@ def training_features(df: pd.DataFrame, workouts: pd.DataFrame) -> pd.DataFrame:
     for kind, name in ((0, "slope"), (1, "wood")):
         out[f"t_n_14_{name}"] = recent[recent["kind"] == kind].groupby("row").size()
     count_cols = [c for c in out.columns if c.startswith("t_n_")]
-    # 調教の記録が1本でもある馬だけ 0 を入れる（馬が記録に無い = 欠損のまま）
+    # 調教の記録がレースの日より前に1本でもある馬だけ 0 を入れる（それ以外 = 欠損のまま）
     filled = out[count_cols].fillna(0.0).to_numpy(dtype=float)
     filled[~known] = np.nan
     out[count_cols] = filled

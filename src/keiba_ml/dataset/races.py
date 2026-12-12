@@ -159,7 +159,8 @@ def build_runners(races: pd.DataFrame, runners: pd.DataFrame, *,
     ijyo = df["result_ijyo_cd"].str.strip()
     # 出走取消・発走除外・競走除外（1/2/3）は走っていないので出走集合から抜く。
     # 競走中止・失格（4/5）は走ったので残し、3着以内ではないものとして扱う。
-    df = df[~(df["has_result"] & ijyo.isin(keiba_config.IJYO_EXCLUDED))].copy()
+    # 出馬表（結果なし）の行も同じ。出馬表では通常 "0" で、取消は速報系の値で埋めてから来る。
+    df = df[~ijyo.isin(keiba_config.IJYO_EXCLUDED)].copy()
     df["result_rank"] = _to_int(df["result_kakutei_jyuni"])
     df.loc[~df["has_result"], "result_rank"] = pd.NA
 

@@ -373,6 +373,24 @@ Phase 2（血統モデル）。**2026-10-19 に実データで端から端まで
     NN を除いた基準は 83.5%。複勝・3連複・オッズなしの規則は 100% に届かなかった
   - 上乗せが無かった実験のスクリプト（上に名前の出る `run_cb_sub.py`・`old_venue_rule.py`・`run_mkt.py`・`market_mix.py` など計23本）は削除した。
     結果は `docs/ml/nn_results_20261120.md` に残す。`nnlib.py` の損失 `pl+bce+mkt` は `run_mkt.py` 用で、今は使われない
+- **日付を指定して NN で「平均2頭」のレースを出す（2026-12-12、スキル `.claude/skills/nn-race-picks`、設計 `docs/superpowers/specs/2026-12-12-nn-race-picker-design.md`、受け入れ `docs/ml/live_accept_20261212.md`）**:
+  `scripts/ml/nn/nn_picks.py --date D [--rebuild]`（保存があれば数秒、無ければ約25〜30分。終了コード 0 正常 / 1 作成失敗 / 2 検査失敗）、
+  `nn_candidate.py --build DIR`（候補のファインチューニングと `report.md`）、`nn_model.py show|list|adopt|rollback`。採用は所有者が明示したときだけ
+  - 出力は `data/ml/live/`: `builds/`（取り込み・表・予測）・`picks/<YYYYMMDD>/`（`.json` と `.md`、status ok だけ再利用）・`models/<id>/`（`ref2025_seed{k}.parquet` は CPU の2025年予測で毎回の健全性検査の基準）・`candidates/<id>/report.md`・`active.json`（採用中。今は `ftp_final`）・`history.jsonl`
+  - **調教の重複除去は `make_date` 以外の生の全列で判定する**（`training.load_workouts`、キャッシュ `workouts_v4_`）。最初の実装は使う列に絞った後で判定していて、
+    時計の無い別々の調教（同じ馬・同じ日の 07:00 と 07:15 など）を消していた。2025年の健全性 |差| 6.7e-3 はこの誤りが原因で、
+    「`ftp_final` の学習表に重複があった」という当初の説明は誤り（基の版 `20261108T122115Z` は 2019〜2025年で重複 0、2026-01〜10 も 0。重複は調教日が 2026-11 以降の行だけ
+    （基の版の 11月分にも坂路 4,055・ウッド 755。live の統合版では 11-01 以降の約14%）で、作成日だけ違う同じ行）。除去の有無はモデルの記録の `dedupe` に従い `nn_picks.py` が決める（`--no-dedupe` は所有者が指定したときだけ）。
+    **`ftp_final` は `dedupe` true**（直した鍵で除いても 2025年の健全性は 3 種とも |差| 0。2026-12-12、build `20261212T073600Z`）。
+    前向きの検証（`nn_fwd`）は重複を含んだまま作られているので、除去の有無による 12-06・12-13 の違いは `docs/ml/live_accept_20261212.md` 末尾の追記
+  - **`KEIBA_TRAINING_DEDUPE` が未設定なら除かない**（`live_build.py` は全段で "1"/"0" を明示する）。CatBoost の総合モデル（`combined.py`・`registry.py`・`scripts/ml/predict.py` など）の経路は
+    重複を除かず、この部品を入れる前と同じ特徴量になる
+  - 出走取消・除外は作成時にリアルタイム配信 0B14 から取る（保存済みの出馬表は更新されない）ので、当日朝の `--rebuild` がいちばん検証の条件に近い
+    （`--rebuild` は保存済みの予想も build も使わず取り直す）。対象日の取消が出馬表のどの馬にも当たらなければ検査の失敗（終了コード 2）。
+    保存済みの予想は、モデル・T・重複除去が採用中と同じときだけ再利用する
+  - **`training_features` の `known` を as-of に直した（Task 5a、b7ac587）。** コミット済みのコードは調教の表に載っている馬を全部 known と数えており、未来の調教が入る漏れだった。
+    CatBoost の総合モデル `20261109_training_v2` の表はこの修正に照らした確認をしていない
+  - **既存の CURRENT（`data/*/CURRENT`）と `data/ml/explore/nn/`・`nn_fwd/` には書かない**
 - **距離適性モデル（2026-10-20、`--model distance`）** は「今回の距離がその馬に合うか」だけを見る。
   **強さの水準は特徴量に入れない**（強さだけが違う2頭は本人の特徴量が完全に一致する。
   `tests/ml/test_ml_distance.py` が固定）。最初の版は「3着以内に入った距離の平均」の欠損が強さを表して
