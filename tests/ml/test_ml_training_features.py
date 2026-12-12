@@ -116,3 +116,50 @@ def test_truncation_check_catches_same_day_workouts(monkeypatch):
         RUNNERS, leaked, name="t", columns=columns,
         builder=lambda part: registry._training_rebuild(part, workouts))
     assert bad["status"] == "fail", bad
+
+
+def _slope_frame(n):
+    return pd.DataFrame({
+        "tresen_kubun": ["0"] * n, "chokyo_date": ["2024-05-01"] * n,
+        "ketto_num": [str(i) for i in range(n)],
+        "time_4f": [str(50 + i) for i in range(n)], "time_3f": [str(38 + i) for i in range(n)],
+        "lap_2": ["13.0"] * n, "lap_1": [str(12 + i * 0.1) for i in range(n)],
+        "data_kubun": ["1"] * n})
+
+
+def _empty_wood():
+    return pd.DataFrame(columns=["tresen_kubun", "chokyo_date", "ketto_num", "course", "time_5f",
+                                 "time_4f", "time_3f", "lap_2", "lap_1", "data_kubun"])
+
+
+def test_normalize_workouts_drops_exact_duplicates():
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2)
+    dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
+    a = training.normalize_workouts(slope, _empty_wood())
+    b = training.normalize_workouts(dup, _empty_wood())
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_normalize_workouts_keeps_duplicates_when_disabled():
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2)
+    dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
+    assert len(training.normalize_workouts(dup, _empty_wood(), dedupe=False)) == len(slope) + 1
+
+
+def test_load_workouts_cache_name_depends_on_dedupe(tmp_path, monkeypatch):
+    data_dir, cache = tmp_path / "t", tmp_path / "cache"
+    folder = data_dir / "versions" / "V1"
+    folder.mkdir(parents=True)
+    n = training.MIN_DAY_GROUP + 2
+    slope = _slope_frame(n)
+    pd.concat([slope, slope.iloc[[0]]]).to_csv(folder / "slope.csv.gz", index=False)
+    _empty_wood().drop(columns=["time_5f"]).to_csv(folder / "wood.csv.gz", index=False)
+
+    monkeypatch.delenv("KEIBA_TRAINING_DEDUPE", raising=False)
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n
+    assert (cache / "workouts_v3_V1.parquet").exists()
+    assert not (cache / "workouts_v2_V1.parquet").exists()
+
+    monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "0")
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n + 1
+    assert (cache / "workouts_v2_V1.parquet").exists()

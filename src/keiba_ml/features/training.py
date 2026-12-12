@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -50,11 +51,18 @@ def _day_z(values: pd.Series, keys: list[pd.Series]) -> pd.Series:
     return z.where(n >= MIN_DAY_GROUP).clip(-4.0, 4.0)
 
 
-def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame) -> pd.DataFrame:
-    """2種類の調教を1つの表にして z 値を足す。列: ketto_num, day(datetime), kind(0坂路/1ウッド), ..."""
+def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame, *,
+                       dedupe: bool = True) -> pd.DataFrame:
+    """2種類の調教を1つの表にして z 値を足す。列: ketto_num, day(datetime), kind(0坂路/1ウッド), ...
+
+    ``dedupe`` なら、生の行（データ区分 0 を除いた後）の全列が一致する行を z 値の前に1つにする。
+    JV-Link の通常取得には約3割の完全な重複があり、本数の特徴量（``t_n_14`` など）を膨らませる。
+    """
     frames = []
     for kind, raw in ((0, slope), (1, wood)):
         d = raw[raw["data_kubun"].astype(str) != "0"].copy()
+        if dedupe:
+            d = d.drop_duplicates()
         course = d["course"].astype(str) if kind else pd.Series("S", index=d.index)
         day = pd.to_datetime(d["chokyo_date"])
         tresen = d["tresen_kubun"].astype(str)
@@ -80,17 +88,23 @@ def normalize_workouts(slope: pd.DataFrame, wood: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_workouts(version: str = "", *, data_dir: Path = TRAINING_DATA_DIR,
-                  cache_dir: Path | None = None) -> pd.DataFrame:
-    """調教の版を読む。作り直しは数分かかるので data/ml/cache に版ごとに残す。"""
+                  cache_dir: Path | None = None, dedupe: bool | None = None) -> pd.DataFrame:
+    """調教の版を読む。作り直しは数分かかるので data/ml/cache に版ごとに残す。
+
+    ``dedupe=None`` は環境変数 ``KEIBA_TRAINING_DEDUPE`` に従う（``"0"`` なら重複を除かない。既定は除く）。
+    キャッシュの名前は除くとき ``workouts_v3_``、除かないとき従来の ``workouts_v2_``。
+    """
+    if dedupe is None:
+        dedupe = os.environ.get("KEIBA_TRAINING_DEDUPE", "1").strip() != "0"
     version = version or _current_version(data_dir)
     cache_dir = cache_dir or ML_DATA_DIR / "cache"
-    cached = cache_dir / f"workouts_v2_{version}.parquet"
+    cached = cache_dir / f"workouts_{'v3' if dedupe else 'v2'}_{version}.parquet"
     if cached.exists():
         return pd.read_parquet(cached)
     folder = data_dir / "versions" / version
     slope = pd.read_csv(folder / "slope.csv.gz", dtype=str, usecols=_SLOPE_COLUMNS)
     wood = pd.read_csv(folder / "wood.csv.gz", dtype=str, usecols=_WOOD_COLUMNS)
-    table = normalize_workouts(slope, wood)
+    table = normalize_workouts(slope, wood, dedupe=dedupe)
     cache_dir.mkdir(parents=True, exist_ok=True)
     table.to_parquet(cached, index=False)
     return table
