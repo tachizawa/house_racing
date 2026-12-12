@@ -22,7 +22,10 @@ def default_ftp_final_record() -> dict:
         "weights": {str(k): f"data/ml/explore/nn/runs/ftp_final/seed{k}_global.pt" for k in (0, 1, 2)},
         "ref_2025": {str(k): f"data/ml/live/models/ftp_final/ref2025_seed{k}.parquet" for k in (0, 1, 2)},
         "drops": list(LL.PREDAY_DROP),
-        "dedupe": False,   # 学習した表は調教の重複を除いていない。除くと 2025 の健全性が 0 にならない
+        # 調教の重複除去（make_date 以外の生の全列で判定）。基の版は 2019〜2025 年に重複が無い。
+        # 以前の「除くと 2025 の健全性が 0 にならない」は、使う列だけで判定して別々の調教を消していた誤りによる
+        # （2026-12-12 最終レビュー I-4）。実データで |差| 0 を確かめてから true にする
+        "dedupe": False,
         "t_main": SR.saved_rule("wfp")["T"],
         "t_sub": SR.thresholds("wfp")[2.10],
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

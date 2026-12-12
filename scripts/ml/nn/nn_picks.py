@@ -3,8 +3,10 @@
     .venv\\Scripts\\python.exe scripts/ml/nn/nn_picks.py --date 2026-12-13 [--rebuild] [--no-dedupe] [--build DIR]
 
 保存済みの予想（data/ml/live/picks/<YYYYMMDD>/latest）があり --rebuild が無ければ、それを表示するだけ。
+ただし保存の状態が ok で、モデル・T・調教の重複除去が採用中のモデルと同じときだけ（違えばやり直す）。
+--rebuild は保存済みの予想も build も使わず、取り込み（当日の取消 0B14 を含む）からやり直す。
 終了コード: 0 正常（該当なし・開催なしを含む）、1 取り込みの失敗、2 検査の失敗。
-保存済みの予想の状態が ok でなければ（出馬表未確定・開催なし）再利用せずやり直す。
+標準出力: 予想の Markdown 本文と、最後に「保存: <.json のパス>」（同じ名前の .md が隣にある）。
 """
 from __future__ import annotations
 
@@ -20,12 +22,27 @@ import live_lib as LL  # noqa: E402
 LIVE = Path(__file__).resolve().parents[3] / "data" / "ml" / "live"
 
 
+def reuse_mismatch(saved: dict | None, model: dict, dedupe: bool) -> str | None:
+    """保存済みの予想を使えない理由。使えるなら None。
+    status が ok で、モデル・T（主・副）・調教の重複除去が今の採用中と同じときだけ使う。"""
+    if saved is None:
+        return "保存なし"
+    if saved.get("status") != "ok":
+        return f"状態が {saved.get('status')!r}"
+    for key, now in (("model_id", model.get("id")), ("t_main", model.get("t_main")),
+                     ("t_sub", model.get("t_sub")), ("dedupe", dedupe)):
+        if key not in saved or saved[key] != now:
+            return f"{key} が違う（保存 {saved.get(key)!r} / 今 {now!r}）"
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")
-    ap.add_argument("--rebuild", action="store_true", help="保存済みがあっても取り込み・予測をやり直す")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="保存済みの予想も build も使わず、取り込み（当日の取消を含む）・予測をやり直す")
     ap.add_argument("--no-dedupe", action="store_true",
-                    help="調教の重複を除かない（既定はモデルの model.json の dedupe。無ければ除く）")
+                    help="調教の重複を除かない（既定は採用中のモデルの model.json の dedupe。キーが無ければ除く）")
     ap.add_argument("--build", type=Path, default=None, help="使う build のディレクトリ（取り込みを省く）")
     ap.add_argument("--root", type=Path, default=LIVE)
     a = ap.parse_args(argv)
@@ -33,23 +50,26 @@ def main(argv=None) -> int:
         date.fromisoformat(a.date)
     except ValueError:
         ap.error(f"--date は YYYY-MM-DD: {a.date}")
-    if not a.rebuild:
-        saved = LL.load_latest(a.root / "picks", a.date)
-        if saved is not None and saved.get("status") == "ok":
-            print(LL.latest_markdown(a.root / "picks", a.date))
-            return 0
-        if saved is not None:
-            print(f"保存済みの予想の状態が {saved.get('status')!r} なので、取り込みと予測をやり直す")
-    import live_predict as LP
     import nn_model
     model = LL.active_model(a.root, default=None if (a.root / "active.json").exists()
                             else nn_model.default_ftp_final_record())
+    dedupe = False if a.no_dedupe else bool(model.get("dedupe", True))
+    if not a.rebuild:
+        saved = LL.load_latest(a.root / "picks", a.date)
+        why = reuse_mismatch(saved, model, dedupe)
+        if saved is not None and why is None:
+            print(LL.latest_markdown(a.root / "picks", a.date))
+            return 0
+        if saved is not None:
+            print(f"保存済みの予想を使わない（{why}）。取り込みと予測をやり直す")
+    import live_predict as LP
     try:
         if a.build is not None:
             build_dir = a.build
         else:
             import live_build
-            build_dir = live_build.build(a.date, dedupe=False if a.no_dedupe else bool(model.get('dedupe', True)))
+            # --rebuild は build も取り直す（当日朝の取消 0B14 を新しく読む）
+            build_dir = live_build.build(a.date, dedupe=dedupe, reuse=not a.rebuild)
     except Exception as e:   # BuildError など
         print(f"取り込みの失敗: {e}", file=sys.stderr)
         return 1

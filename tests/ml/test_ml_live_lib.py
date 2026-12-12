@@ -181,10 +181,13 @@ def _load_lp():
     return mod
 
 
-def _result(day, created):
-    return {"status": "ok", "date": day, "created_at": created, "fetched_at": "x", "model_id": "ftp_final",
-            "t_main": 1.79, "t_sub": 1.96, "versions": {}, "races_total": 0, "races_target": 0,
-            "races_with_result": 0, "picks": []}
+def _result(day, created, **kw):
+    # モデル・T・dedupe は DEFAULT（dedupe キーなし = 除く）と同じ。nn_picks の再利用の条件を満たす
+    r = {"status": "ok", "date": day, "created_at": created, "fetched_at": "x", "model_id": "ftp_final",
+         "t_main": DEFAULT["t_main"], "t_sub": DEFAULT["t_sub"], "dedupe": True, "versions": {},
+         "races_total": 0, "races_target": 0, "races_with_result": 0, "picks": []}
+    r.update(kw)
+    return r
 
 
 def test_no_races_day():
@@ -192,6 +195,59 @@ def test_no_races_day():
     res = LP.result_for_empty_day("2026-12-15", model={"id": "ftp_final", "t_main": 1.79, "t_sub": 1.96},
                                   fetched_at="2026-12-14T12:00:00+09:00")
     assert res["status"] == "no_races" and "開催なし" in LL.render(res)
+
+
+def test_target_day_not_found():
+    LP = _load_lp()
+    bj = {"scratches_not_found": [["2026121306050811", "05"], ["2026121406050801", "01"]],
+          "scratches_unmatched": [["2026121306050811", "05"], ["2026121306050812", "03"]]}
+    assert LP.target_day_not_found(bj, "2026-12-13") == [["2026121306050811", "05"]]
+    # 古い build（not_found が無い）は unmatched で代える。ピン留め（null）は空
+    assert LP.target_day_not_found({"scratches_unmatched": [["2026121306050812", "03"]]}, "2026-12-13") \
+        == [["2026121306050812", "03"]]
+    assert LP.target_day_not_found({"scratches_not_found": None, "scratches_unmatched": None}, "2026-12-13") == []
+
+
+def _fake_day(tmp_path, monkeypatch, not_found):
+    """predict_day を表なしで動かす。make_races に着いたら Reached を投げる。"""
+    import json
+    LP = _load_lp()
+
+    class Reached(Exception):
+        pass
+    rows = pd.DataFrame({"race_id": ["2026121306050811"] * 2, "umaban": ["01", "02"],
+                         "race_date": pd.Timestamp("2026-12-13"), "has_result": False})
+    monkeypatch.setattr(LP, "_prepare", lambda b, d: (rows, pd.DataFrame(index=rows.index), {"num": [], "cat": []},
+                                                      None, None))
+    monkeypatch.setattr(LP, "sanity_2025", lambda *a: {})
+    monkeypatch.setattr(LP, "_races_on_day", lambda v, d: (1, pd.DataFrame()))
+    monkeypatch.setattr(LP.L, "make_races", lambda *a: (_ for _ in ()).throw(Reached()))
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "build.json").write_text(json.dumps({
+        "status": "complete", "race_version": "R", "training_version": "T", "dataset_id": "D",
+        "scratches_fetched": True, "scratches_count": 0, "dedupe": True,
+        "scratches_unmatched": not_found, "scratches_not_found": not_found}), encoding="utf-8")
+    return LP, b, Reached
+
+
+def test_predict_day_stops_on_target_day_scratch_not_found(tmp_path, monkeypatch):
+    # 対象日の取消が版のどの馬にも当たらなければ止める（nn_picks は終了コード 2。レビュー I-5）
+    LP, b, Reached = _fake_day(tmp_path, monkeypatch, [["2026121306050811", "05"]])
+    with pytest.raises(LP.CheckFailed, match="当たらない"):
+        LP.predict_day(b, "2026-12-13", {"id": "m", "drops": [], "t_main": 1.8, "t_sub": 2.0})
+
+
+def test_predict_day_ignores_other_day_scratch(tmp_path, monkeypatch):
+    LP, b, Reached = _fake_day(tmp_path, monkeypatch, [["2026121406050801", "05"]])
+    with pytest.raises(Reached):     # 検査を通って予測に進む
+        LP.predict_day(b, "2026-12-13", {"id": "m", "drops": [], "t_main": 1.8, "t_sub": 2.0})
+
+
+def test_render_shows_scratches_not_found():
+    s = LL.render(_render_base(scratches_not_found=[["2026121306050811", "05"]]))
+    assert "当たらなかった取消" in s and "2026121306050811" in s
+    assert "当たらなかった取消" not in LL.render(_render_base())
 
 
 def test_reuse_saved_picks(tmp_path):
@@ -209,7 +265,7 @@ def test_rebuild_keeps_old(tmp_path):
 
 
 # ---- nn_picks の再利用の判定（data/ は読まない）----
-def _load_picks(monkeypatch, tmp_path, calls, build_dir=None, check_fail=False):
+def _load_picks(monkeypatch, tmp_path, calls, build_dir=None, check_fail=False, build_args=None):
     import json
     import types
     bdir = build_dir or tmp_path / "b"
@@ -226,8 +282,14 @@ def _load_picks(monkeypatch, tmp_path, calls, build_dir=None, check_fail=False):
             raise CheckFailed("x")
         return _result(day, "20261214T000000Z")
 
+    def build(day, *, dedupe, reuse):     # 既定値を持たせない: nn_picks が両方を明示して渡すこと
+        calls.append("build")
+        if build_args is not None:
+            build_args.append({"day": day, "dedupe": dedupe, "reuse": reuse})
+        return bdir
+
     lp = types.SimpleNamespace(predict_day=predict_day, CheckFailed=CheckFailed)
-    lb = types.SimpleNamespace(build=lambda day, dedupe=True: (calls.append("build"), bdir)[1])
+    lb = types.SimpleNamespace(build=build)
     nm = types.SimpleNamespace(default_ftp_final_record=lambda: {"id": "ftp_final"})
     monkeypatch.setitem(sys.modules, "live_predict", lp)
     monkeypatch.setitem(sys.modules, "live_build", lb)
@@ -265,6 +327,64 @@ def test_nn_picks_rebuilds_when_not_ok(tmp_path, monkeypatch, capsys, status):
     assert LL.load_latest(tmp_path / "picks", "2026-12-13")["created_at"] == "20261214T000000Z"
 
 
+def test_nn_picks_rebuild_refetches_build(tmp_path, monkeypatch):
+    # --rebuild は保存済みの予想だけでなく build も再利用しない（当日朝の取消を取り直す。レビュー I-1）
+    calls, args = [], []
+    mod = _load_picks(monkeypatch, tmp_path, calls, build_args=args)
+    _prep_root(tmp_path, "ok")
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path), "--rebuild"]) == 0
+    assert calls == ["build", "predict"]
+    assert args == [{"day": "2026-12-13", "dedupe": True, "reuse": False}]
+
+
+def test_nn_picks_without_rebuild_allows_build_reuse(tmp_path, monkeypatch):
+    calls, args = [], []
+    mod = _load_picks(monkeypatch, tmp_path, calls, build_args=args)
+    LL.active_model(tmp_path, default=DEFAULT)
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 0
+    assert args == [{"day": "2026-12-13", "dedupe": True, "reuse": True}]
+
+
+@pytest.mark.parametrize("record, flag, want", [
+    ({}, [], True),                       # 記録に dedupe が無ければ除く
+    ({"dedupe": True}, [], True),
+    ({"dedupe": False}, [], False),       # モデルの記録に従う
+    ({"dedupe": True}, ["--no-dedupe"], False),
+])
+def test_nn_picks_dedupe_follows_model_record(tmp_path, monkeypatch, record, flag, want):
+    calls, args = [], []
+    mod = _load_picks(monkeypatch, tmp_path, calls, build_args=args)
+    LL.active_model(tmp_path, default={**DEFAULT, **record})
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path), *flag]) == 0
+    assert [a["dedupe"] for a in args] == [want]
+
+
+@pytest.mark.parametrize("change", [
+    {"model_id": "cand1"}, {"t_main": 1.5}, {"t_sub": 2.5}, {"dedupe": False}, {"dedupe": None},
+])
+def test_nn_picks_does_not_reuse_other_model(tmp_path, monkeypatch, capsys, change):
+    # 保存は ok でも、モデル・T・重複除去が採用中と違えば使わない（レビュー I-3）
+    calls = []
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    LL.active_model(tmp_path, default=DEFAULT)
+    LL.save(tmp_path / "picks", _result("2026-12-13", "20261212T120000Z", **change))
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 0
+    assert calls == ["build", "predict"]
+    assert "使わない" in capsys.readouterr().out
+
+
+def test_nn_picks_does_not_reuse_saved_without_dedupe(tmp_path, monkeypatch):
+    # dedupe を記録していない古い保存は使わない
+    calls = []
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    LL.active_model(tmp_path, default=DEFAULT)
+    r = _result("2026-12-13", "20261212T120000Z")
+    del r["dedupe"]
+    LL.save(tmp_path / "picks", r)
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 0
+    assert calls == ["build", "predict"]
+
+
 def test_nn_picks_exit_codes(tmp_path, monkeypatch):
     LL.active_model(tmp_path, default=DEFAULT)
     calls = []
@@ -288,6 +408,21 @@ def test_candidate_periods_holdout_weeks():
     assert p["train"][1] == "2026-11-08" and p["compare"] == ("2026-11-09", "2026-12-06")
     with pytest.raises(ValueError):
         LL.candidate_periods("2025-02-01", holdout_weeks=12)   # 学習期間が空になる
+
+
+def test_check_compare_after_fit():
+    # 比較期間は、基にするモデルが結果を使った最後の日より後でなければならない（レビュー I-2）
+    p = LL.candidate_periods("2026-12-06", holdout_weeks=12)          # 比較 2026-09-14〜
+    # fit_range が null（ftp_final）は 2024-12-31 まで使ったとみなす
+    assert LL.check_compare_after_fit({"id": "ftp_final", "fit_range": None}, p) == "2024-12-31"
+    assert LL.check_compare_after_fit({"id": "c", "fit_range": ["2025-01-01", "2026-09-13"]}, p) == "2026-09-13"
+    for end in ("2026-09-14", "2026-10-01"):                           # 当日・後ろ
+        with pytest.raises(ValueError):
+            LL.check_compare_after_fit({"id": "c", "fit_range": ["2025-01-01", end]}, p)
+    # null の扱い: 比較期間が 2024 年に掛かれば拒む
+    with pytest.raises(ValueError):
+        LL.check_compare_after_fit({"id": "ftp_final", "fit_range": None},
+                                   {"train": ("2024-01-01", "2024-06-30"), "compare": ("2024-07-01", "2025-01-31")})
 
 
 def test_candidate_thresholds_use_predictions_only():

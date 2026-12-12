@@ -114,6 +114,8 @@ def render(result: dict) -> str:
     lines.append(f"- 取消は {result.get('fetched_at', '')} 時点まで反映")
     if not result.get("scratch_verified", False):
         lines.append("- 取消の反映は未確認")
+    if result.get("scratches_not_found"):
+        lines.append(f"- 出馬表の馬に当たらなかった取消・除外: {result['scratches_not_found']}")
     lines.append("")
     if st == "no_races":
         lines.append("開催なし")
@@ -284,6 +286,24 @@ def candidate_periods(last_result_day: str, holdout_weeks: int = 12) -> dict:
         raise ValueError(f"学習期間が空になる（結果のある最後の日 {last_result_day}、保留 {holdout_weeks} 週）")
     f = lambda t: t.strftime("%Y-%m-%d")  # noqa: E731
     return {"train": ("2025-01-01", f(d)), "compare": (f(d + pd.Timedelta(days=1)), f(last))}
+
+
+#: fit_range が null のモデル（ftp_final）の、結果を学習に使った最後の日。ftp_final は 2014〜2023 で学習し、
+#: 2024 年で早期終了（ES）した。ES も結果を使うので 2024 年末までを「使った」とみなす。
+FIT_END_WHEN_UNRECORDED = "2024-12-31"
+
+
+def check_compare_after_fit(active: dict, periods: dict) -> str:
+    """候補の比較期間が、基にするモデル（採用中）の結果を使った期間より後にあることを確かめる。
+    重なると、比較期間の結果で学習した重みから候補を作り、採用中の側の比較も標本内になる。
+    重なれば ValueError。使った最後の日を返す。"""
+    fr = active.get("fit_range")
+    end = fr[1] if fr else FIT_END_WHEN_UNRECORDED
+    if pd.Timestamp(periods["compare"][0]) <= pd.Timestamp(end):
+        raise ValueError(f"比較期間の始まり {periods['compare'][0]} が、基にするモデル {active.get('id')} の"
+                         f"学習の終わり {end} 以前。比較期間の結果を学習に使ったモデルから候補を作ることになる"
+                         "（--holdout-weeks を小さくするか、新しい build を使う）")
+    return end
 
 
 def candidate_thresholds(act: pd.DataFrame, t_main: float, t_sub: float, cand: pd.DataFrame) -> tuple[float, float]:

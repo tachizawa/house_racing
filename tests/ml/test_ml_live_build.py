@@ -46,6 +46,10 @@ def test_rewrite_removes_00_and_applies_scratches(tmp_path):
     assert rows[4][3] == "0"              # "0" は空にならない
     assert st["removed_umaban00"] == 1 and st["applied"] == 2 and st["rows"] == 4
     assert st["unmatched"] == [["R2", "01"], ["R9", "05"]]
+    # どの行にも無い組だけ（結果のある行に当たった R2/01 は入らない）。馬番 00 の行は当たりに数えない
+    assert st["not_found"] == [["R9", "05"]]
+    st = LB.rewrite_race_horses(src, tmp_path / "c.csv", [("R1", "00", "1")])
+    assert st["not_found"] == [["R1", "00"]]
 
 
 def test_rewrite_missing_column(tmp_path):
@@ -169,6 +173,7 @@ def test_scratches_and_copy_writes_code_and_bookkeeping(tmp_path, monkeypatch):
     assert b.meta["scratches_count"] == 1
     assert len(b.meta["scratches_unmatched"]) == 2                 # (R1,02) と (R9,05)
     assert ["R9", "05"] in b.meta["scratches_unmatched"]
+    assert b.meta["scratches_not_found"] == [["R9", "05"]]
     assert "scratches_error" not in b.meta
     b.save()
     saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
@@ -206,9 +211,30 @@ def test_pinned_build_json_has_explicit_null_scratches(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "guard", lambda stage: None)
     b._execute()
     saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
-    for key in ("scratches_fetched", "scratches_count", "scratches_unmatched"):
+    for key in ("scratches_fetched", "scratches_count", "scratches_unmatched", "scratches_not_found"):
         assert key in saved and saved[key] is None
     assert saved["status"] == "complete"
+
+
+@pytest.mark.parametrize("dedupe, want", [(True, "1"), (False, "0")])
+def test_run_sets_training_dedupe_env_for_every_stage(tmp_path, monkeypatch, dedupe, want):
+    # load_workouts の既定（未設定 = 除かない）に頼らず、どの段にも build の dedupe を明示する
+    import subprocess
+    seen = []
+
+    def fake_run(cmd, cwd, env, stdout, stderr):
+        seen.append(env.get("KEIBA_TRAINING_DEDUPE"))
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(LB.subprocess, "run", fake_run)
+    monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "0" if dedupe else "1")    # 親の環境は上書きされる
+    b = LB.Builder(date(2026, 12, 13), dedupe=dedupe, race_version=None, training_version=None)
+    b.dir = tmp_path / "build"
+    b.dir.mkdir()
+    monkeypatch.setattr(b, "guard", lambda stage: None)
+    for spec in LB.stage_commands({**b.ctx, "build_dir": b.dir}):
+        if spec["cmd"][0] != "(in-process)":
+            b.run(spec)
+    assert seen and set(seen) == {want}
 
 
 def test_execute_marks_failed_and_reraises_keyboard_interrupt(tmp_path, monkeypatch):

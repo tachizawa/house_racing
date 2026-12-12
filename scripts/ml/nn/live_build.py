@@ -70,10 +70,14 @@ def rewrite_race_horses(src: Path, dst: Path, scratches: list[tuple[str, str, st
 
     scratches は (race_id, umaban, ijyo_cd)。書くのは出馬表の行（data_kubun 1/2）だけで、
     結果のある行には触らない。列の順・UTF-8・改行 LF は元（store.VersionWriter）と同じ。
-    返す値: rows（書いた行数）・removed_umaban00・applied・unmatched（組の一覧）。
+    返す値: rows（書いた行数）・removed_umaban00・applied・unmatched（書かなかった組の一覧）・
+    not_found（unmatched のうち、版のどの行（馬番 "00" の行を除く）にも無い組。結果のある行に当たった組は
+    入らない）。not_found が対象日にあれば、取消が反映されないまま頭数・レース内の相対値が作られる
+    （live_predict が止める）。
     """
     want = {(r, u): c for r, u, c in scratches}
     done: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
     removed = rows = 0
     with src.open("r", encoding="utf-8", newline="") as fin, \
             dst.open("w", encoding="utf-8", newline="") as fout:
@@ -91,14 +95,17 @@ def rewrite_race_horses(src: Path, dst: Path, scratches: list[tuple[str, str, st
                 removed += 1
                 continue
             key = (row[i_race], row[i_uma])
-            if key in want and row[i_kubun] in _ENTRY_KUBUN:
-                row[i_ijyo] = want[key]
-                done.add(key)
+            if key in want:
+                seen.add(key)
+                if row[i_kubun] in _ENTRY_KUBUN:
+                    row[i_ijyo] = want[key]
+                    done.add(key)
             writer.writerow(row)
             rows += 1
     unmatched = sorted(k for k in want if k not in done)
     return {"rows": rows, "removed_umaban00": removed, "applied": len(done),
-            "unmatched": [list(k) for k in unmatched]}
+            "unmatched": [list(k) for k in unmatched],
+            "not_found": [list(k) for k in unmatched if k not in seen]}
 
 
 def _sha256(path: Path) -> str:
@@ -141,6 +148,7 @@ def copy_live_version(src: Path, dst: Path, scratches: list[tuple[str, str, str]
         manifest["live_edit"] = {
             "source_version": manifest["version_id"], "removed_umaban00": stats["removed_umaban00"],
             "scratches_applied": stats["applied"], "scratches_unmatched": stats["unmatched"],
+            "scratches_not_found": stats["not_found"],
             "note": "馬番 00 の行を除き、出馬表の行の result_ijyo_cd に速報系 AV の取消・除外を書いた"}
         manifest["version_id"] = dst.name
         (tmp / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -304,7 +312,9 @@ class Builder:
 
     def run(self, spec: dict) -> str:
         name = spec["name"]
-        env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **spec.get("env", {})}
+        # 調教の重複除去は load_workouts の既定（未設定 = 除かない）に頼らず、全段で build の dedupe を明示する
+        env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **spec.get("env", {}),
+               "KEIBA_TRAINING_DEDUPE": "1" if self.dedupe else "0"}
         log = self.dir / f"{name}.out"
         t0 = time.time()
         with log.open("w", encoding="utf-8") as fh:
@@ -374,6 +384,7 @@ class Builder:
             self.meta["scratches_fetched"] = None
             self.meta["scratches_count"] = None
             self.meta["scratches_unmatched"] = None
+            self.meta["scratches_not_found"] = None
             for need in (RACE_DIR / "versions" / ctx["race_version"] / "manifest.json",
                          TRAINING_DIR / "versions" / ctx["training_version"] / "manifest.json"):
                 if not need.exists():
@@ -413,6 +424,7 @@ class Builder:
         self.meta["umaban00_removed"] = stats["removed_umaban00"]
         self.meta["scratches_count"] = stats["applied"]
         self.meta["scratches_unmatched"] = stats["unmatched"]
+        self.meta["scratches_not_found"] = stats["not_found"]
 
     def _verify(self) -> None:
         for name in ("rows.parquet", "features.parquet", "meta.json", "seq.npy", "seq_meta.json"):

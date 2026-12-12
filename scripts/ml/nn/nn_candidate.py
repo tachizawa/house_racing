@@ -138,6 +138,10 @@ def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> 
         has = rows["has_result"].astype(bool)
         last_day = rows.loc[has, "race_date"].max().strftime("%Y-%m-%d")
         per = LL.candidate_periods(last_day, holdout_weeks)
+        try:
+            LL.check_compare_after_fit(active, per)
+        except ValueError as e:
+            raise SystemExit(f"候補を作らない: {e}")
         cid = "ft_" + per["train"][1].replace("-", "") + ("_smoke" if smoke else "")
         mdir = live / "models" / cid
         if LL.model_path(live, cid).exists():

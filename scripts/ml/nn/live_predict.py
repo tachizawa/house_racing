@@ -101,7 +101,7 @@ def result_for_empty_day(day: str, model: dict, fetched_at: str, status: str = "
     res = {"status": status, "date": day, "created_at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
            "fetched_at": fetched_at, "model_id": model.get("id"), "t_main": model.get("t_main"),
            "t_sub": model.get("t_sub"), "versions": {}, "sanity": None, "scratch_verified": False,
-           "scratches_count": None, "races_total": 0, "races_target": 0, "races_with_result": 0,
+           "scratches_count": None, "scratches_not_found": [], "dedupe": model.get("dedupe"), "races_total": 0, "races_target": 0, "races_with_result": 0,
            "races_not_final": 0, "picks": []}
     res.update(extra)
     return res
@@ -116,6 +116,19 @@ def _races_on_day(race_version: str, day: str) -> tuple[int, pd.DataFrame]:
     return len(races), races
 
 
+def target_day_not_found(bj: dict, day: str) -> list:
+    """build.json の取消のうち、対象日の race_id で版のどの馬にも当たらなかった組（race_id, 馬番）。
+
+    scratches_not_found が無い古い build は scratches_unmatched（結果のある行に当たった組も含む）で代える
+    （止める側に倒す）。ピン留め（どちらも null）は取消を適用していないので空。
+    """
+    lst = bj.get("scratches_not_found")
+    if lst is None and "scratches_not_found" not in bj:
+        lst = bj.get("scratches_unmatched")
+    day8 = day.replace("-", "")
+    return [list(k) for k in (lst or []) if str(k[0]).startswith(day8)]
+
+
 def predict_day(build_dir: Path, day: str, model: dict) -> dict:
     build_dir = Path(build_dir)
     bj = json.loads((build_dir / "build.json").read_text(encoding="utf-8"))
@@ -124,8 +137,10 @@ def predict_day(build_dir: Path, day: str, model: dict) -> dict:
     n_day, races_day = _races_on_day(bj["race_version"], day)
     versions = {"race": bj["race_version"], "training": bj["training_version"],
                 "dataset": bj["dataset_id"], "table": build_dir.name}
+    not_found = target_day_not_found(bj, day)
     base = dict(scratch_verified=bj.get("scratches_fetched") is True,
-                scratches_count=bj.get("scratches_count"), versions=versions)
+                scratches_count=bj.get("scratches_count"), scratches_not_found=not_found,
+                dedupe=bj.get("dedupe"), versions=versions)
     saved = L.TABLE
     try:
         rows, feats, meta, prep, seq = _prepare(build_dir, model["drops"])
@@ -139,6 +154,10 @@ def predict_day(build_dir: Path, day: str, model: dict) -> dict:
         if not mask.any():
             res["status"] = "not_final" if n_day > 0 else "no_races"
             return res
+        # 検査: 対象日の取消・除外（0B14）が版のどの馬にも当たらなければ、取消が頭数・相対値に効いていない
+        if not_found:
+            raise CheckFailed(f"対象日の取消・除外 {len(not_found)} 件が出馬表の馬に当たらない"
+                              f"（race_id・馬番）: {not_found[:10]}")
         # 検査: 対象の行で全部欠損なのに、普通は入っている列
         cols = list(meta["num"]) + list(meta["cat"])
         d = pd.Timestamp(day)

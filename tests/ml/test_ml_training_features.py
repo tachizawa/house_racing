@@ -152,31 +152,66 @@ def _empty_wood():
 def test_normalize_workouts_drops_exact_duplicates():
     slope = _slope_frame(training.MIN_DAY_GROUP + 2)
     dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
-    a = training.normalize_workouts(slope, _empty_wood())
-    b = training.normalize_workouts(dup, _empty_wood())
+    a = training.normalize_workouts(slope, _empty_wood(), dedupe=True)
+    b = training.normalize_workouts(dup, _empty_wood(), dedupe=True)
     pd.testing.assert_frame_equal(a, b)
 
 
-def test_normalize_workouts_keeps_duplicates_when_disabled():
+def test_normalize_workouts_keeps_duplicates_by_default():
     slope = _slope_frame(training.MIN_DAY_GROUP + 2)
     dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
     assert len(training.normalize_workouts(dup, _empty_wood(), dedupe=False)) == len(slope) + 1
+    assert len(training.normalize_workouts(dup, _empty_wood())) == len(slope) + 1   # 既定は除かない
+
+
+def test_normalize_workouts_dedupe_key_ignores_only_make_date():
+    # 使う列が同じでも調教時刻が違えば別の調教（消さない）。make_date だけ違う行は同じ調教（1つにする）
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2).assign(chokyo_time="0700", make_date="20261101")
+    other_time = slope.iloc[[0]].assign(chokyo_time="0715")
+    resent = slope.iloc[[1]].assign(make_date="20261102")
+    raw = pd.concat([slope, other_time, resent], ignore_index=True)
+    assert len(training.normalize_workouts(raw, _empty_wood(), dedupe=True)) == len(slope) + 1
+
+
+def _write_version(folder, slope):
+    folder.mkdir(parents=True)
+    slope.to_csv(folder / "slope.csv.gz", index=False)
+    _empty_wood().drop(columns=["time_5f"]).to_csv(folder / "wood.csv.gz", index=False)
 
 
 def test_load_workouts_cache_name_depends_on_dedupe(tmp_path, monkeypatch):
     data_dir, cache = tmp_path / "t", tmp_path / "cache"
-    folder = data_dir / "versions" / "V1"
-    folder.mkdir(parents=True)
     n = training.MIN_DAY_GROUP + 2
     slope = _slope_frame(n)
-    pd.concat([slope, slope.iloc[[0]]]).to_csv(folder / "slope.csv.gz", index=False)
-    _empty_wood().drop(columns=["time_5f"]).to_csv(folder / "wood.csv.gz", index=False)
+    _write_version(data_dir / "versions" / "V1", pd.concat([slope, slope.iloc[[0]]]))
 
+    # 未設定は除かない（総合モデルの経路はこの部品の前と同じ）
     monkeypatch.delenv("KEIBA_TRAINING_DEDUPE", raising=False)
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n + 1
+    assert (cache / "workouts_v2_V1.parquet").exists()
+    assert not list(cache.glob("workouts_v4_*"))
+
+    monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "1")
     assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n
-    assert (cache / "workouts_v3_V1.parquet").exists()
-    assert not (cache / "workouts_v2_V1.parquet").exists()
+    assert (cache / "workouts_v4_V1.parquet").exists()
+    assert not list(cache.glob("workouts_v3_*"))
 
     monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "0")
     assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n + 1
-    assert (cache / "workouts_v2_V1.parquet").exists()
+
+
+def test_load_workouts_dedupe_reads_full_raw_key(tmp_path):
+    # 生の CSV で調教時刻だけ違う2行は両方残り、make_date だけ違う2行は1つになる
+    n = training.MIN_DAY_GROUP + 2
+    slope = _slope_frame(n)
+    slope.insert(2, "chokyo_time", "0700")
+    slope.insert(5, "lap_4", "")
+    slope["make_date"] = "20261101"
+    raw = pd.concat([slope, slope.iloc[[0]].assign(chokyo_time="0715"),
+                     slope.iloc[[1]].assign(make_date="20261102")], ignore_index=True)
+    data_dir = tmp_path / "t"
+    _write_version(data_dir / "versions" / "V1", raw)
+    got = training.load_workouts("V1", data_dir=data_dir, cache_dir=tmp_path / "c", dedupe=True)
+    assert len(got) == n + 1
+    assert list(got.columns) == list(training.load_workouts(
+        "V1", data_dir=data_dir, cache_dir=tmp_path / "c", dedupe=False).columns)
