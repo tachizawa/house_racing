@@ -307,3 +307,42 @@ def test_candidate_thresholds_use_predictions_only():
     assert (cand["eh_n"] >= t_sub).sum() == (act["eh_n"] >= 1.97).sum()
     # 渡した列は eh_n だけ（hits が無くても動く）
     assert LL.candidate_thresholds(act[["eh_n"]], 1.79, 1.97, cand[["eh_n"]]) == base
+
+
+def _nn_candidate():
+    spec = importlib.util.spec_from_file_location("nn_candidate", _DIR / "nn_candidate.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _cand_root(tmp_path):
+    rec = {"id": "c1", "seeds": [0], "note": "x", "t_main": 1.0, "t_sub": 2.0}
+    LL._write_json(LL.model_path(tmp_path, "c1"), rec)
+    (tmp_path / "candidates" / "c1").mkdir(parents=True)
+    (tmp_path / "candidates" / "c1" / "report.md").write_text("# r\n", encoding="utf-8")
+
+
+def test_verify_candidate_records_success(tmp_path):
+    nc = _nn_candidate()
+    _cand_root(tmp_path)
+    seen = {}
+    nc.verify_candidate(tmp_path, "c1", lambda m: seen.update(m=m) or {"0": {"rows": 5, "max_abs_diff": 0.0}})
+    assert seen["m"]["id"] == "c1"   # load_model で読み直したもの
+    assert LL.load_model(tmp_path, "c1")["sanity_2025"]["ok"] is True
+    assert "健全性 2025" in (tmp_path / "candidates/c1/report.md").read_text(encoding="utf-8")
+
+
+def test_verify_candidate_failure_fails_and_blocks_adopt(tmp_path):
+    nc = _nn_candidate()
+    _cand_root(tmp_path)
+
+    def bad(m):
+        raise nc.LP.CheckFailed("|差| 1e-3")
+    with pytest.raises(SystemExit) as e:
+        nc.verify_candidate(tmp_path, "c1", bad)
+    assert e.value.code == 1
+    m = LL.load_model(tmp_path, "c1")
+    assert m["status"] == "sanity_failed" and m["sanity_2025"]["ok"] is False
+    with pytest.raises(ValueError):
+        LL.adopt(tmp_path, "c1", "r", force=True)

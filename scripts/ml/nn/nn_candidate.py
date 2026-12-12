@@ -96,6 +96,32 @@ def render_report(cid: str, info: dict, cmp_: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def verify_candidate(live: Path, cid: str, sanity_fn) -> dict:
+    """model.json を load_model で読み直し（nn_picks と同じ経路）、健全性 2025 を実行して結果を model.json と
+    report.md に記録する。失敗（CheckFailed）なら status=sanity_failed を書いて SystemExit(1)。"""
+    cand = LL.load_model(live, cid)
+    rpt = live / "candidates" / cid / "report.md"
+    try:
+        res = sanity_fn(cand)
+    except LP.CheckFailed as e:
+        cand["status"] = "sanity_failed"
+        cand["sanity_2025"] = {"ok": False, "error": str(e)}
+        cand["note"] = "健全性 2025 に失敗（使えない候補）。" + str(cand.get("note") or "")
+        LL._write_json(LL.model_path(live, cid), cand)
+        if rpt.exists():
+            rpt.write_text(rpt.read_text(encoding="utf-8")
+                           + f"\n## 健全性 2025\n\n失敗（使えない候補）: {e}\n", encoding="utf-8")
+        print(f"健全性 2025 失敗: {e}", file=sys.stderr)
+        raise SystemExit(1)
+    cand["sanity_2025"] = {"ok": True, "per_seed": res}
+    LL._write_json(LL.model_path(live, cid), cand)
+    if rpt.exists():
+        lines = "".join(f"- seed {k}: {v['rows']} 行、|差| 最大 {v['max_abs_diff']:.2e}\n" for k, v in res.items())
+        rpt.write_text(rpt.read_text(encoding="utf-8") + "\n## 健全性 2025\n\n" + lines
+                       + "（保存した参照と全行一致。|差| = 0）\n", encoding="utf-8")
+    return res
+
+
 def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> str:
     import torch
     import run_ft
@@ -193,6 +219,7 @@ def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> 
                                                          indent=2), encoding="utf-8")
         (cdir / "report.md").write_text(render_report(cid, info, cmp_), encoding="utf-8")
         LL._write_json(LL.model_path(live, cid), cand)   # 最後に書く（途中で落ちた候補は一覧に出ない）
+        verify_candidate(live, cid, lambda m: LP.sanity_2025(m, rows, feats, meta, prep, seq))
         print(f"候補 {cid}: T 主 {t_main:.4f} 副 {t_sub:.4f}（採用中 {active['t_main']:.4f} / {active['t_sub']:.4f}）")
         print(f"report: {cdir / 'report.md'}")
         return cid

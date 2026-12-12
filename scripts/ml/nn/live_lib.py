@@ -214,6 +214,8 @@ def adopt(root: Path, model_id: str, reason: str, force: bool = False) -> None:
     m = load_model(root, model_id)
     if "smoke" in str(m.get("note") or "") and not force:
         raise ValueError(f"モデル {model_id!r} は smoke 用（note に smoke）。採用するなら force=True / --force")
+    if m.get("status") == "sanity_failed":
+        raise ValueError(f"モデル {model_id!r} は健全性 2025 に失敗した候補。採用できない")
     prev = _active_id(root)
     at = _now()
     hist = root / "history.jsonl"
