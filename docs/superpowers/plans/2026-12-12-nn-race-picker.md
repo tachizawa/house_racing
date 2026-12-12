@@ -307,7 +307,7 @@ Expected: PASS
    - `KEIBA_SEQ_DS=data/ml/live/datasets/<dataset_id>/runners.parquet`
    - `KEIBA_TRAINING_VERSION=<build_id>_merged`
    - `KEIBA_TRAINING_DEDUPE=1|0`
-5. 再利用: `reuse` が真で、同じ日付の完成した build があり、その `fetched_at` が対象日の前日 18:00 より後なら、新しく作らずそれを返す。前日の夜以降に取った出馬表ならそれ以上は変わらないとみなす。当日朝の取消を反映したいときは `--no-reuse` で作り直す。
+5. 再利用: `reuse` が真で、同じ日付の完成した build があり、その `fetched_at` が対象日の前日 18:00 より後なら（2026-12-13 のレビュー対応で、判定は出馬表を取り始めた時刻 `race_fetched_at` に変えた。`fetched_at` は取消を取った時刻）、新しく作らずそれを返す。前日の夜以降に取った出馬表ならそれ以上は変わらないとみなす。当日朝の取消を反映したいときは `--no-reuse` で作り直す。
 6. 途中で失敗したら `status` を "failed" にして止める。作りかけを完成扱いにしない。
 
 - [ ] **Step 1: `--date` を受けて各段のコマンドを表示するだけの `--dry-run` を書き、目で確かめる**

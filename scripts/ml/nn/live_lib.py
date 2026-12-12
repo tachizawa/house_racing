@@ -234,9 +234,11 @@ def adopt(root: Path, model_id: str, reason: str, force: bool = False) -> None:
     _write_json(root / "active.json", {"id": model_id, "adopted_at": at, "reason": reason})
 
 
-def rollback(root: Path) -> str:
+def rollback(root: Path, force: bool = False) -> str:
     """直前の採用の `from` に戻す（= adopt(その id, reason="rollback")）。戻した id を返す。
-    履歴が無い・戻り先が無いときは ValueError。戻したこと自体も履歴に残るので、続けて rollback すると行き来する。"""
+    履歴が無い・戻り先が無いときは ValueError。戻したこと自体も履歴に残るので、続けて rollback すると行き来する。
+    戻り先が smoke のモデルなら adopt と同じく force=True が要る（smoke から本番のモデルに戻った後の rollback で
+    smoke に戻らないように）。"""
     root = Path(root)
     hist = root / "history.jsonl"
     lines = [ln for ln in hist.read_text(encoding="utf-8").splitlines() if ln.strip()] if hist.exists() else []
@@ -245,7 +247,7 @@ def rollback(root: Path) -> str:
     prev = _json.loads(lines[-1]).get("from")
     if not prev:
         raise ValueError("戻り先のモデルが履歴に無い")
-    adopt(root, prev, reason="rollback", force=True)
+    adopt(root, prev, reason="rollback", force=force)
     return prev
 
 

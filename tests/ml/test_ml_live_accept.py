@@ -94,10 +94,12 @@ def _report_case(monkeypatch, eh_b, picks_b="01-02-03"):
 def test_report_numeric_gate(monkeypatch):
     model = _report_case(monkeypatch, 2.0 + 1e-5)
     assert LA._report("a", "a", None, "b", "b", None, model)["pass"] is False                 # CPU 同士は数値も見る
-    r = LA._report("a", "a", None, "b", "b", None, model, numeric_gate=False)
-    assert r["pass"] is True and r["eh_n_max_abs_diff"] > 1e-6                               # vs-fwd は記録だけ
+    r = LA._report("a", "a", None, "b", "b", None, model, tol=LA.VS_FWD_TOL)
+    assert r["pass"] is True and r["eh_n_max_abs_diff"] > 1e-6                               # GPU/CPU の差は通す
+    model = _report_case(monkeypatch, 2.0 + 5e-3)
+    assert LA._report("a", "a", None, "b", "b", None, model, tol=LA.VS_FWD_TOL)["pass"] is False    # 大きな差は拾う
     model = _report_case(monkeypatch, 2.0 + 1e-5, picks_b="01-02-04")
-    assert LA._report("a", "a", None, "b", "b", None, model, numeric_gate=False)["pass"] is False   # 上位3頭は合否
+    assert LA._report("a", "a", None, "b", "b", None, model, tol=LA.VS_FWD_TOL)["pass"] is False    # 上位3頭は合否
 
 
 def test_report_no_common_races_fails(monkeypatch):
@@ -105,5 +107,12 @@ def test_report_no_common_races_fails(monkeypatch):
     monkeypatch.setattr(LA, "_summ", lambda rows, ps, model: pd.DataFrame(
         {"eh_n": [2.0], "tier": [""], "picks": ["x"]}, index=["R1" if rows == "a" else "R2"]))
     monkeypatch.setattr(LA, "_keyed", lambda rows, ps: [pd.Series(dtype=float)])
-    r = LA._report("a", "a", None, "b", "b", None, {"seeds": [0], "t_main": 1.8, "t_sub": 2.0}, numeric_gate=False)
+    r = LA._report("a", "a", None, "b", "b", None, {"seeds": [0], "t_main": 1.8, "t_sub": 2.0}, tol=LA.VS_FWD_TOL)
     assert r["pass"] is False                                                                 # 落ちずに不合格
+
+
+def test_vs_fwd_uses_loose_tolerance():
+    import inspect
+    src = inspect.getsource(LA.cmd_vs_fwd)
+    assert "tol=VS_FWD_TOL" in src
+    assert LA.CPU_TOL < 1.5e-4 < LA.VS_FWD_TOL      # gpu_ref_maxdiff（最大 1.5e-4）は vs-fwd でだけ通す

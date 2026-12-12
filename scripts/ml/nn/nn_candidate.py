@@ -131,6 +131,14 @@ def build_mismatch(bj: dict, active: dict) -> str | None:
     return None
 
 
+def precheck_active(active: dict, sanity_fn) -> dict:
+    """採用中のモデルの健全性 2025 を、候補を作る build で確かめる。通らなければ SystemExit（何も書かない）。"""
+    try:
+        return sanity_fn(active)
+    except LP.CheckFailed as e:
+        raise SystemExit(f"候補を作らない: 採用中 {active['id']} の健全性 2025 がこの build で通らない: {e}")
+
+
 def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> str:
     import torch
     import run_ft
@@ -147,11 +155,6 @@ def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> 
     saved_ft = dict(run_ft.FT)
     try:
         rows, feats, meta, prep, seq = LP._prepare(build_dir, drops)
-        # 採用中のモデルがこの表で保存どおりの点数を出すこと（比べる相手の入力がずれていないこと）
-        try:
-            LP.sanity_2025(active, rows, feats, meta, prep, seq)
-        except LP.CheckFailed as e:
-            raise SystemExit(f"候補を作らない: 採用中 {active['id']} の健全性 2025 がこの build で通らない: {e}")
         has = rows["has_result"].astype(bool)
         last_day = rows.loc[has, "race_date"].max().strftime("%Y-%m-%d")
         per = LL.candidate_periods(last_day, holdout_weeks)
@@ -162,7 +165,10 @@ def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> 
         cid = "ft_" + per["train"][1].replace("-", "") + ("_smoke" if smoke else "")
         mdir = live / "models" / cid
         if LL.model_path(live, cid).exists():
-            raise SystemExit(f"{cid} は既にある（{mdir}）。上書きしない")
+            raise SystemExit(f"{cid} は既にある（{mdir}）。上書きしない"
+                             "（健全性の記録が無い途中の候補なら、所有者の了解を得てフォルダを消してから作り直す）")
+        # 採用中のモデルがこの表で保存どおりの点数を出すこと（比べる相手の入力がずれていないこと）
+        precheck_active(active, lambda m: LP.sanity_2025(m, rows, feats, meta, prep, seq))
         cdir = live / "candidates" / cid
         print(f"最後の結果の日 {last_day}、学習 {per['train']}、比較 {per['compare']}、候補 {cid}", flush=True)
 

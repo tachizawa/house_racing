@@ -5,8 +5,9 @@
 保存済みの予想（data/ml/live/picks/<YYYYMMDD>/latest）があり --rebuild が無ければ、それを表示するだけ。
 ただし保存の状態が ok で、モデル・T・調教の重複除去が採用中のモデルと同じときだけ（違えばやり直す）。
 --rebuild は保存済みの予想も build も使わず、取り込み（当日の取消 0B14 を含む）からやり直す。
---build DIR は作成済みの build を使う（日付・重複除去が合わないものは拒む。--rebuild とは一緒に使えない）。
-終了コード: 0 正常（該当なし・開催なしを含む）、1 取り込みの失敗、2 検査の失敗。
+--build DIR は作成済みの build から予測する（保存済みの予想は使わない。日付・重複除去が合わない build は拒む。
+--rebuild とは一緒に使えない）。
+終了コード: 0 正常（該当なし・開催なしを含む）、1 取り込みの失敗・引数の誤り、2 検査の失敗。
 標準出力: 予想の Markdown 本文と、最後に「保存: <.json のパス>」（同じ名前の .md が隣にある）。
 """
 from __future__ import annotations
@@ -46,8 +47,17 @@ def build_mismatch(bj: dict, day: str, dedupe: bool) -> str | None:
     return None
 
 
+class _Parser(argparse.ArgumentParser):
+    """引数の誤りを終了コード 1 にする（argparse の既定の 2 は「検査の失敗」と区別できない）。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"引数の誤り: {message}", file=sys.stderr)
+        raise SystemExit(1)
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = _Parser(description=__doc__.splitlines()[0])
     ap.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")
     ap.add_argument("--rebuild", action="store_true",
                     help="保存済みの予想も build も使わず、取り込み（当日の取消を含む）・予測をやり直す")
@@ -57,7 +67,7 @@ def main(argv=None) -> int:
     ap.add_argument("--root", type=Path, default=LIVE)
     a = ap.parse_args(argv)
     try:
-        date.fromisoformat(a.date)
+        a.date = date.fromisoformat(a.date).isoformat()   # 20261213 なども受けるので YYYY-MM-DD にそろえる
     except ValueError:
         ap.error(f"--date は YYYY-MM-DD: {a.date}")
     if a.rebuild and a.build is not None:
@@ -66,7 +76,7 @@ def main(argv=None) -> int:
     model = LL.active_model(a.root, default=None if (a.root / "active.json").exists()
                             else nn_model.default_ftp_final_record())
     dedupe = False if a.no_dedupe else bool(model.get("dedupe", True))
-    if not a.rebuild:
+    if not a.rebuild and a.build is None:      # --build は指定の build から予測する（保存を使わない）
         saved = LL.load_latest(a.root / "picks", a.date)
         why = reuse_mismatch(saved, model, dedupe)
         if saved is not None and why is None:

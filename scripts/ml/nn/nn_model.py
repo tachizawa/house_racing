@@ -1,4 +1,4 @@
-﻿"""モデルの採用・戻し。使い方: nn_model.py show | list | adopt <id> --reason "..." [--force] | rollback"""
+﻿"""モデルの採用・戻し。使い方: nn_model.py show | list | adopt <id> --reason "..." [--force] | rollback [--force]"""
 from __future__ import annotations
 
 import argparse
@@ -46,7 +46,8 @@ def main(argv=None) -> int:
     a.add_argument("id")
     a.add_argument("--reason", required=True)
     a.add_argument("--force", action="store_true")
-    sub.add_parser("rollback")
+    r = sub.add_parser("rollback")
+    r.add_argument("--force", action="store_true", help="戻り先が smoke のモデルでも戻す")
     args = ap.parse_args(argv)
     root = args.root
     try:
@@ -62,7 +63,7 @@ def main(argv=None) -> int:
             LL.adopt(root, args.id, args.reason, force=args.force)
             print(f"採用: {args.id}")
         else:
-            print(f"戻した: {LL.rollback(root)}")
+            print(f"戻した: {LL.rollback(root, force=args.force)}")
     except ValueError as e:
         print(f"エラー: {e}", file=sys.stderr)
         return 1

@@ -161,9 +161,15 @@ def _summ(rows, ps, model):
     return out
 
 
-def _report(name_a, ra, psa, name_b, rb, psb, model, numeric_gate: bool = True) -> dict:
-    """2つの予測を比べる。合否は行・レースの組、段階、上位3頭の一致。numeric_gate なら数値の |差| ≤ 1e-6 も合否に入れる。
-    False（GPU 由来の参照と比べる vs-fwd。spec §7 の受け入れ2）のときは数値の差を記録するだけ。"""
+#: 同じ CPU 同士（compare）の数値の許容。
+CPU_TOL = 1e-6
+#: GPU 由来の参照（nn_fwd）と比べる vs-fwd の数値の上限。GPU と CPU の差（ftp_final の gpu_ref_maxdiff は 1.1〜1.5e-4）は
+#: 合否に使わないが、特徴量の経路が壊れたときの大きな差は拾う（spec §7 の受け入れ2）。
+VS_FWD_TOL = 1e-3
+
+
+def _report(name_a, ra, psa, name_b, rb, psb, model, tol: float = CPU_TOL) -> dict:
+    """2つの予測を比べる。合否は行・レースの組、段階、上位3頭の一致と、点数・eh_n の |差| ≤ tol。"""
     import numpy as np
     ka, kb = _keyed(ra, psa), _keyed(rb, psb)
     res = {"seeds": {}}
@@ -173,7 +179,7 @@ def _report(name_a, ra, psa, name_b, rb, psb, model, numeric_gate: bool = True) 
         same_set = set(a.index) == set(b.index)
         d = float(np.abs(a.loc[common].to_numpy(np.float64) - b.loc[common].to_numpy(np.float64)).max()) if len(common) else float("nan")
         res["seeds"][str(sd)] = {"n_a": len(a), "n_b": len(b), "same_keys": same_set, "max_abs_diff": d}
-        ok &= same_set and (d <= 1e-6 or not numeric_gate)
+        ok &= same_set and d <= tol
     oa, ob = _summ(ra, psa, model), _summ(rb, psb, model)
     common = oa.index.intersection(ob.index)
     eh = (float(np.abs(oa.loc[common, "eh_n"].to_numpy() - ob.loc[common, "eh_n"].to_numpy()).max())
@@ -183,8 +189,8 @@ def _report(name_a, ra, psa, name_b, rb, psb, model, numeric_gate: bool = True) 
     res.update({"races_a": len(oa), "races_b": len(ob), "same_races": set(oa.index) == set(ob.index),
                 "eh_n_max_abs_diff": eh, "tier_same": tier_same, "picks_same": picks_same,
                 "selected_a": int((oa["tier"] != "").sum()), "selected_b": int((ob["tier"] != "").sum())})
-    ok &= res["same_races"] and len(common) > 0 and (eh <= 1e-6 or not numeric_gate) and tier_same and picks_same
-    res["numeric_gate"] = numeric_gate
+    ok &= res["same_races"] and len(common) > 0 and eh <= tol and tier_same and picks_same
+    res["tol"] = tol
     res["pass"] = bool(ok)
     return res
 
@@ -201,7 +207,7 @@ def cmd_vs_fwd(a) -> int:
         s = pd.Series(df["score"].to_numpy(), index=df["row"].to_numpy())
         keep = pd.to_datetime(fr.loc[s.index, "race_date"]) == pd.Timestamp(a.day)
         pf.append(s[keep.to_numpy()])
-    res = _report("build", rows, ps, "fwd", fr, pf, model, numeric_gate=False)   # 参照は GPU。数値は記録だけ
+    res = _report("build", rows, ps, "fwd", fr, pf, model, tol=VS_FWD_TOL)   # 参照は GPU。GPU/CPU の差は通す
     res["sanity"] = sanity
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["pass"] else 1

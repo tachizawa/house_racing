@@ -281,3 +281,34 @@ def test_execute_marks_failed_and_reraises_keyboard_interrupt(tmp_path, monkeypa
         b.execute()
     saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
     assert saved["status"] == "failed" and "KeyboardInterrupt" in saved["error"]
+
+
+def test_unpinned_execute_records_race_fetched_at_before_fetch(tmp_path, monkeypatch):
+    # 再利用の判定に使う race_fetched_at は、出馬表を取る段より前に書く（取消を取った fetched_at とは別）
+    monkeypatch.setattr(LB, "RAW_ROOT", tmp_path / "raw")
+    (tmp_path / "raw").mkdir()
+    day = date(2000, 1, 2)          # 前日 18:00 は必ず過去なので、時計に依らず再利用の対象になる
+    b = LB.Builder(day, dedupe=True, race_version=None, training_version=None)
+    b.dir = tmp_path / "build"
+    b.dir.mkdir()
+    seen = {}
+
+    def run(spec):
+        if spec["name"] == "fetch_race":
+            seen["race_fetched_at"] = b.meta.get("race_fetched_at")
+        if spec["name"] in ("dump_slop", "dump_wood"):
+            (tmp_path / "raw" / f"x_{spec['name'][5:].upper()}").mkdir()
+        return "version_id: V1\n"
+
+    def scratches():
+        b.meta["scratches_fetched"] = True
+        b.meta["fetched_at"] = "2099-01-01T00:00:00+09:00"
+    monkeypatch.setattr(b, "run", run)
+    monkeypatch.setattr(b, "_scratches_and_copy", scratches)
+    monkeypatch.setattr(b, "_verify", lambda: None)
+    monkeypatch.setattr(b, "guard", lambda stage: None)
+    b._execute()
+    saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
+    assert seen["race_fetched_at"] is not None and saved["race_fetched_at"] == seen["race_fetched_at"]
+    assert saved["race_fetched_at"] < saved["fetched_at"]
+    assert LB.find_reusable(tmp_path, day, True) == b.dir

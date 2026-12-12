@@ -524,7 +524,29 @@ def test_nn_picks_rejects_rebuild_with_build(tmp_path, monkeypatch):
     LL.active_model(tmp_path, default=DEFAULT)
     with pytest.raises(SystemExit) as e:
         mod.main(["--date", "2026-12-13", "--root", str(tmp_path), "--rebuild", "--build", str(tmp_path / "b")])
-    assert e.value.code == 2 and calls == []
+    assert e.value.code == 1 and calls == []              # 引数の誤りは 1（2 は検査の失敗）
+    with pytest.raises(SystemExit) as e:
+        mod.main(["--date", "2026-13-01", "--root", str(tmp_path)])
+    assert e.value.code == 1
+
+
+def test_nn_picks_build_ignores_saved_picks(tmp_path, monkeypatch, capsys):
+    # 保存済みの ok の予想があっても、--build は検査してその build から予測する（レビューの再指摘 1）
+    import json
+    calls = []
+    b = tmp_path / "given"
+    b.mkdir()
+    mod = _load_picks(monkeypatch, tmp_path, calls, build_dir=b)
+    _prep_root(tmp_path, "ok")
+    args = ["--date", "2026-12-13", "--root", str(tmp_path), "--build", str(b)]
+    (b / "build.json").write_text(json.dumps({"status": "failed", "date": "2026-12-06", "dedupe": False}),
+                                  encoding="utf-8")
+    assert mod.main(args) == 1 and calls == []
+    (b / "build.json").write_text(json.dumps({"status": "complete", "date": "2026-12-13",
+                                              "dedupe": bool(LL.active_model(tmp_path).get("dedupe", True))}),
+                                  encoding="utf-8")
+    assert mod.main(args) == 0 and calls == ["predict"]
+    assert mod.main(["--date", "20261213", "--root", str(tmp_path), "--build", str(b)]) == 0   # 日付の書き方をそろえる
 
 
 def test_candidate_build_mismatch_dedupe():
@@ -534,3 +556,36 @@ def test_candidate_build_mismatch_dedupe():
     assert "重複除去" in nc.build_mismatch({"dedupe": False}, {"id": "a", "dedupe": True})
     assert "重複除去" in nc.build_mismatch({"dedupe": True}, {"id": "a", "dedupe": False})
     assert nc.build_mismatch({"dedupe": True}, {"id": "a"}) is None     # キーが無いモデルは除く（nn_picks と同じ）
+
+
+def test_candidate_precheck_active():
+    nc = _nn_candidate()
+    seen = []
+    assert nc.precheck_active({"id": "a"}, lambda m: seen.append(m["id"]) or {"0": {}}) == {"0": {}}
+    assert seen == ["a"]
+
+    def bad(m):
+        raise nc.LP.CheckFailed("|差| 1e-3")
+    with pytest.raises(SystemExit, match="採用中 a の健全性"):
+        nc.precheck_active({"id": "a"}, bad)
+
+
+def test_candidate_run_calls_precheck_after_exists_check_and_before_writes():
+    # run() の中の順序: 既にある候補の拒否 → 採用中の健全性 → 書き込み（mdir.mkdir）
+    src = (_DIR / "nn_candidate.py").read_text(encoding="utf-8")
+    body = src[src.index("def run("):]
+    i_exists, i_pre, i_mkdir = (body.index("は既にある"), body.index("precheck_active(active"),
+                                body.index("mdir.mkdir"))
+    assert i_exists < i_pre < i_mkdir
+
+
+def test_rollback_to_smoke_needs_force(tmp_path):
+    LL.active_model(tmp_path, default=DEFAULT)
+    _write_model(tmp_path, "sm", note="smoke test")
+    LL.adopt(tmp_path, "sm", reason="x", force=True)
+    LL.adopt(tmp_path, "ftp_final", reason="back")       # 実データと同じ: 最後の履歴は sm → ftp_final
+    before = (tmp_path / "history.jsonl").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="smoke"):
+        LL.rollback(tmp_path)
+    assert (tmp_path / "history.jsonl").read_text(encoding="utf-8") == before   # 拒んだら何も書かない
+    assert LL.rollback(tmp_path, force=True) == "sm"
