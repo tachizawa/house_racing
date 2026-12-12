@@ -121,3 +121,104 @@ def test_select_prune_and_prune_scope(tmp_path):
     assert (builds / "other").exists() and outside.exists() and (builds / "20261205T000000Z").exists()
     with pytest.raises(LB.BuildError):
         LB.prune(tmp_path)          # builds という名前でないものは拒否
+
+
+# ---------------------------------------------------------------------------
+# Builder._scratches_and_copy（JV-Link は呼ばない。fetch_scratches は差し替える）
+# ---------------------------------------------------------------------------
+def _builder_with_fetch_version(tmp_path, monkeypatch):
+    fetch_root, race_dir = tmp_path / "fetch", tmp_path / "race"
+    src = fetch_root / "versions" / "20261212T000000Z"
+    src.mkdir(parents=True)
+    _write(src / "race_horses.csv", [["R1", "01", "a", "0", "2"],      # 出馬表（取消が付く）
+                                     ["R1", "02", "b", "0", "7"],      # 結果のある行
+                                     ["R1", "03", "c", "0", "2"]])
+    (src / "races.csv").write_text("race_id\nR1\n", encoding="utf-8")
+    man = {"version_id": src.name, "status": "complete", "record_counts": {"SE": 3},
+           "files": [{"name": "races.csv", "rows": 1, "bytes": 1, "sha256": "x"},
+                     {"name": "race_horses.csv", "rows": 3, "bytes": 1, "sha256": "x"}]}
+    (src / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    (race_dir / "versions").mkdir(parents=True)
+    monkeypatch.setattr(LB, "RACE_FETCH", fetch_root)
+    monkeypatch.setattr(LB, "RACE_DIR", race_dir)
+    b = LB.Builder(date(2026, 12, 13), dedupe=True, race_version=None, training_version=None)
+    b.dir = tmp_path / "build"
+    b.dir.mkdir()
+    b.ctx["race_fetch_version"] = src.name
+    b.ctx["race_version"] = src.name + "_live"
+    return b, race_dir / "versions" / b.ctx["race_version"]
+
+
+def test_scratches_and_copy_writes_code_and_bookkeeping(tmp_path, monkeypatch):
+    import pandas as pd
+    import keiba.ingest.scratches as S
+    seen = []
+
+    def fake(day):
+        seen.append(day)
+        return pd.DataFrame({"race_id": ["R1", "R1", "R9"], "umaban": ["01", "02", "05"],
+                             "ijyo_cd": ["1", "3", "2"]})
+    monkeypatch.setattr(S, "fetch_scratches", fake)
+    b, dst = _builder_with_fetch_version(tmp_path, monkeypatch)
+    b._scratches_and_copy()
+    rows = _read(dst / "race_horses.csv")
+    assert rows[1][:2] == ["R1", "01"] and rows[1][3] == "1"      # 出馬表の行に書いた
+    assert rows[2][:2] == ["R1", "02"] and rows[2][3] == "0"      # 結果のある行は触らない
+    assert seen == ["20261213"]
+    assert b.meta["scratches_fetched"] is True
+    assert b.meta["scratches_count"] == 1
+    assert len(b.meta["scratches_unmatched"]) == 2                 # (R1,02) と (R9,05)
+    assert ["R9", "05"] in b.meta["scratches_unmatched"]
+    assert "scratches_error" not in b.meta
+    b.save()
+    saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
+    assert saved["scratches_fetched"] is True and saved["scratches_count"] == 1
+
+
+def test_scratches_fetch_failure_continues_with_flag(tmp_path, monkeypatch):
+    import keiba.ingest.scratches as S
+
+    def boom(day):
+        raise RuntimeError("JV-Link が応答しない")
+    monkeypatch.setattr(S, "fetch_scratches", boom)
+    b, dst = _builder_with_fetch_version(tmp_path, monkeypatch)
+    b._scratches_and_copy()                                         # 例外にならない
+    assert b.meta["scratches_fetched"] is False
+    assert "RuntimeError" in b.meta["scratches_error"] and "応答しない" in b.meta["scratches_error"]
+    assert b.meta["scratches_count"] == 0 and b.meta["scratches_unmatched"] == []
+    assert _read(dst / "race_horses.csv")[1][3] == "0"              # 取消は書かない
+    assert LB.find_reusable(tmp_path, date(2026, 12, 13), True) is None
+
+
+def test_pinned_build_json_has_explicit_null_scratches(tmp_path, monkeypatch):
+    race_dir, train_dir = tmp_path / "race", tmp_path / "train"
+    for root, ver in ((race_dir, "RV"), (train_dir, "TV")):
+        (root / "versions" / ver).mkdir(parents=True)
+        (root / "versions" / ver / "manifest.json").write_text(
+            json.dumps({"fetched_at": "2026-12-12T12:00:00+09:00"}), encoding="utf-8")
+    monkeypatch.setattr(LB, "RACE_DIR", race_dir)
+    monkeypatch.setattr(LB, "TRAINING_DIR", train_dir)
+    b = LB.Builder(date(2026, 12, 13), dedupe=True, race_version="RV", training_version="TV")
+    b.dir = tmp_path / "build"
+    b.dir.mkdir()
+    monkeypatch.setattr(b, "run", lambda spec: "")
+    monkeypatch.setattr(b, "_verify", lambda: None)
+    monkeypatch.setattr(b, "guard", lambda stage: None)
+    b._execute()
+    saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
+    for key in ("scratches_fetched", "scratches_count", "scratches_unmatched"):
+        assert key in saved and saved[key] is None
+    assert saved["status"] == "complete"
+
+
+def test_execute_marks_failed_and_reraises_keyboard_interrupt(tmp_path, monkeypatch):
+    b = LB.Builder(date(2026, 12, 13), dedupe=True, race_version=None, training_version=None)
+    b.dir = tmp_path / "build"
+
+    def interrupt():
+        raise KeyboardInterrupt
+    monkeypatch.setattr(b, "_execute", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        b.execute()
+    saved = json.loads((b.dir / "build.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "failed" and "KeyboardInterrupt" in saved["error"]

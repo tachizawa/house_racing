@@ -332,7 +332,7 @@ class Builder:
         self.save()
         try:
             self._execute()
-        except BaseException as error:
+        except BaseException as error:   # KeyboardInterrupt も failed を記録して再送出する
             self.meta["status"] = "failed"
             self.meta["error"] = f"{type(error).__name__}: {error}"
             self.meta["finished_at"] = datetime.now(JST).isoformat(timespec="seconds")
@@ -370,6 +370,10 @@ class Builder:
             manifest = json.loads((RACE_DIR / "versions" / ctx["race_version"] / "manifest.json")
                                   .read_text(encoding="utf-8"))
             self.meta["fetched_at"] = manifest.get("fetched_at")
+            # ピン留めでは取消を適用しない。後の読み手が KeyError にならないよう null を明示する
+            self.meta["scratches_fetched"] = None
+            self.meta["scratches_count"] = None
+            self.meta["scratches_unmatched"] = None
             for need in (RACE_DIR / "versions" / ctx["race_version"] / "manifest.json",
                          TRAINING_DIR / "versions" / ctx["training_version"] / "manifest.json"):
                 if not need.exists():
@@ -481,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
                       training_version=a.training_version)
     try:
         out = builder.execute()
-    except BaseException as error:
+    except Exception as error:
         print(f"失敗: {error}", file=sys.stderr)
         return 1
     print(f"完成: {out}")
