@@ -65,6 +65,23 @@ def test_known_horse_without_recent_workout_counts_zero():
     assert np.isnan(out.loc[3, "t_oi_z"])
 
 
+def test_known_horse_is_decided_by_workouts_before_race_day():
+    # 記録がレースの日より後だけの馬は「まだ記録が無い」= 欠損（0 ではない）
+    rows = BASE + [("D", "2024-05-05", 0.1), ("D", "2024-05-20", 0.2)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    count_cols = ["t_n_7", "t_n_14", "t_n_30", "t_n_60", "t_n_14_slope", "t_n_14_wood"]
+    assert out.loc[3, count_cols].isna().all()
+    # 前日の記録があれば本数が入る
+    rows = BASE + [("D", "2024-05-04", 0.1)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    assert out.loc[3, "t_n_7"] == 1 and out.loc[3, "t_n_60"] == 1
+    assert out.loc[3, "t_n_14_slope"] == 1 and out.loc[3, "t_n_14_wood"] == 0
+    # 60 日より前だけなら 0
+    rows = BASE + [("D", "2024-01-01", 0.1)]
+    out = training.training_features(RUNNERS, _workouts(rows))
+    assert (out.loc[3, count_cols] == 0).all()
+
+
 def test_trainer_mean_uses_only_earlier_days():
     rows = BASE + [("E", "2024-04-30", -2.0), ("F", "2024-05-08", -2.5)]
     runners = pd.concat([RUNNERS, _runners([("R0", "2024-05-04", "E", "T1"),
@@ -116,3 +133,85 @@ def test_truncation_check_catches_same_day_workouts(monkeypatch):
         RUNNERS, leaked, name="t", columns=columns,
         builder=lambda part: registry._training_rebuild(part, workouts))
     assert bad["status"] == "fail", bad
+
+
+def _slope_frame(n):
+    return pd.DataFrame({
+        "tresen_kubun": ["0"] * n, "chokyo_date": ["2024-05-01"] * n,
+        "ketto_num": [str(i) for i in range(n)],
+        "time_4f": [str(50 + i) for i in range(n)], "time_3f": [str(38 + i) for i in range(n)],
+        "lap_2": ["13.0"] * n, "lap_1": [str(12 + i * 0.1) for i in range(n)],
+        "data_kubun": ["1"] * n})
+
+
+def _empty_wood():
+    return pd.DataFrame(columns=["tresen_kubun", "chokyo_date", "ketto_num", "course", "time_5f",
+                                 "time_4f", "time_3f", "lap_2", "lap_1", "data_kubun"])
+
+
+def test_normalize_workouts_drops_exact_duplicates():
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2)
+    dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
+    a = training.normalize_workouts(slope, _empty_wood(), dedupe=True)
+    b = training.normalize_workouts(dup, _empty_wood(), dedupe=True)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_normalize_workouts_keeps_duplicates_by_default():
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2)
+    dup = pd.concat([slope, slope.iloc[[0]]], ignore_index=True)
+    assert len(training.normalize_workouts(dup, _empty_wood(), dedupe=False)) == len(slope) + 1
+    assert len(training.normalize_workouts(dup, _empty_wood())) == len(slope) + 1   # 既定は除かない
+
+
+def test_normalize_workouts_dedupe_key_ignores_only_make_date():
+    # 使う列が同じでも調教時刻が違えば別の調教（消さない）。make_date だけ違う行は同じ調教（1つにする）
+    slope = _slope_frame(training.MIN_DAY_GROUP + 2).assign(chokyo_time="0700", make_date="20261101")
+    other_time = slope.iloc[[0]].assign(chokyo_time="0715")
+    resent = slope.iloc[[1]].assign(make_date="20261102")
+    raw = pd.concat([slope, other_time, resent], ignore_index=True)
+    assert len(training.normalize_workouts(raw, _empty_wood(), dedupe=True)) == len(slope) + 1
+
+
+def _write_version(folder, slope):
+    folder.mkdir(parents=True)
+    slope.to_csv(folder / "slope.csv.gz", index=False)
+    _empty_wood().drop(columns=["time_5f"]).to_csv(folder / "wood.csv.gz", index=False)
+
+
+def test_load_workouts_cache_name_depends_on_dedupe(tmp_path, monkeypatch):
+    data_dir, cache = tmp_path / "t", tmp_path / "cache"
+    n = training.MIN_DAY_GROUP + 2
+    slope = _slope_frame(n)
+    _write_version(data_dir / "versions" / "V1", pd.concat([slope, slope.iloc[[0]]]))
+
+    # 未設定は除かない（総合モデルの経路はこの部品の前と同じ）
+    monkeypatch.delenv("KEIBA_TRAINING_DEDUPE", raising=False)
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n + 1
+    assert (cache / "workouts_v2_V1.parquet").exists()
+    assert not list(cache.glob("workouts_v4_*"))
+
+    monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "1")
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n
+    assert (cache / "workouts_v4_V1.parquet").exists()
+    assert not list(cache.glob("workouts_v3_*"))
+
+    monkeypatch.setenv("KEIBA_TRAINING_DEDUPE", "0")
+    assert len(training.load_workouts("V1", data_dir=data_dir, cache_dir=cache)) == n + 1
+
+
+def test_load_workouts_dedupe_reads_full_raw_key(tmp_path):
+    # 生の CSV で調教時刻だけ違う2行は両方残り、make_date だけ違う2行は1つになる
+    n = training.MIN_DAY_GROUP + 2
+    slope = _slope_frame(n)
+    slope.insert(2, "chokyo_time", "0700")
+    slope.insert(5, "lap_4", "")
+    slope["make_date"] = "20261101"
+    raw = pd.concat([slope, slope.iloc[[0]].assign(chokyo_time="0715"),
+                     slope.iloc[[1]].assign(make_date="20261102")], ignore_index=True)
+    data_dir = tmp_path / "t"
+    _write_version(data_dir / "versions" / "V1", raw)
+    got = training.load_workouts("V1", data_dir=data_dir, cache_dir=tmp_path / "c", dedupe=True)
+    assert len(got) == n + 1
+    assert list(got.columns) == list(training.load_workouts(
+        "V1", data_dir=data_dir, cache_dir=tmp_path / "c", dedupe=False).columns)
