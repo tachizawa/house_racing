@@ -275,3 +275,35 @@ def test_nn_picks_exit_codes(tmp_path, monkeypatch):
     assert "predict" not in calls
     mod = _load_picks(monkeypatch, tmp_path, calls, check_fail=True)
     assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 2
+
+
+# ---- 候補モデル (Task 9) ----
+def test_candidate_periods_disjoint():
+    p = LL.candidate_periods("2026-12-06", holdout_weeks=12)
+    assert p["train"] == ("2025-01-01", "2026-09-13") and p["compare"] == ("2026-09-14", "2026-12-06")
+
+
+def test_candidate_periods_holdout_weeks():
+    p = LL.candidate_periods("2026-12-06", holdout_weeks=4)
+    assert p["train"][1] == "2026-11-08" and p["compare"] == ("2026-11-09", "2026-12-06")
+    with pytest.raises(ValueError):
+        LL.candidate_periods("2025-02-01", holdout_weeks=12)   # 学習期間が空になる
+
+
+def test_candidate_thresholds_use_predictions_only():
+    rng = np.random.default_rng(0)
+    n = 200
+    act = pd.DataFrame({"eh_n": rng.uniform(1.0, 2.3, n), "hits": rng.integers(0, 4, n)})
+    cand = pd.DataFrame({"eh_n": rng.uniform(0.8, 2.0, n), "hits": rng.integers(0, 4, n)})
+    base = LL.candidate_thresholds(act, 1.79, 1.97, cand)
+    # 結果（hits）をどう変えても閾値は変わらない
+    act2, cand2 = act.copy(), cand.copy()
+    act2["hits"] = rng.permutation(act2["hits"].to_numpy()) * 0 + 3
+    cand2["hits"] = rng.permutation(cand2["hits"].to_numpy())
+    assert LL.candidate_thresholds(act2, 1.79, 1.97, cand2) == base
+    # 選ぶ件数が採用中のモデルと同じ
+    t_main, t_sub = base
+    assert (cand["eh_n"] >= t_main).sum() == (act["eh_n"] >= 1.79).sum()
+    assert (cand["eh_n"] >= t_sub).sum() == (act["eh_n"] >= 1.97).sum()
+    # 渡した列は eh_n だけ（hits が無くても動く）
+    assert LL.candidate_thresholds(act[["eh_n"]], 1.79, 1.97, cand[["eh_n"]]) == base

@@ -270,3 +270,22 @@ def latest_markdown(root: Path, day: str) -> str | None:
         return None
     m = d / f"{p.read_text(encoding='utf-8').strip()}.md"
     return m.read_text(encoding="utf-8") if m.exists() else None
+
+
+# ---- 候補モデル (Task 9) ----
+def candidate_periods(last_result_day: str, holdout_weeks: int = 12) -> dict:
+    """候補の学習期間と比較期間。d = last_result_day − holdout_weeks 週。
+    train = (2025-01-01, d)、compare = (d+1, last_result_day)。重ならない。"""
+    last = pd.Timestamp(last_result_day)
+    d = last - pd.Timedelta(weeks=holdout_weeks)
+    if d < pd.Timestamp("2025-01-01") or holdout_weeks < 1:
+        raise ValueError(f"学習期間が空になる（結果のある最後の日 {last_result_day}、保留 {holdout_weeks} 週）")
+    f = lambda t: t.strftime("%Y-%m-%d")  # noqa: E731
+    return {"train": ("2025-01-01", f(d)), "compare": (f(d + pd.Timedelta(days=1)), f(last))}
+
+
+def candidate_thresholds(act: pd.DataFrame, t_main: float, t_sub: float, cand: pd.DataFrame) -> tuple[float, float]:
+    """比較期間の全レースの eh_n（予測だけ。結果は読まない）から、候補の (T 主, T 副) を決める。
+    採用中のモデルが主・副の T で選ぶ件数と同じ件数を、候補が選ぶ。"""
+    ea, ec = act["eh_n"], cand["eh_n"]
+    return match_rate_threshold(ea, t_main, ec), match_rate_threshold(ea, t_sub, ec)
