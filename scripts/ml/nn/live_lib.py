@@ -1,6 +1,8 @@
-"""まだ走っていないレースの予測に使う、純粋な関数（対象の判定・検査・選択・表示）。
+"""まだ走っていないレースの予測に使う関数。
 
-保存・読み込み・モデルの採用などは別の関数（後続のタスク）がこのファイルに足す。ここでは data/ に書かない。
+- 純粋な関数（対象の判定・検査・選択・表示・候補の期間と T）は data/ を読み書きしない。
+- 保存と読み込み（`save` / `load_latest` / `latest_markdown`）、モデルの記録と採用（`active_model` / `adopt` /
+  `rollback` / `load_model` / `list_models` / `_write_json`）は、引数の root（既定 data/ml/live）の下を読み書きする。
 """
 from __future__ import annotations
 
@@ -111,9 +113,10 @@ def render(result: dict) -> str:
     lines.append(f"- 閾値 T: {result.get('t_main')}（★★: {result.get('t_sub')}）")
     if ver:
         lines.append("- データ版: " + "、".join(f"{k} {v}" for k, v in ver.items()))
-    lines.append(f"- 取消は {result.get('fetched_at', '')} 時点まで反映")
-    if not result.get("scratch_verified", False):
-        lines.append("- 取消の反映は未確認")
+    if result.get("scratch_verified", False):
+        lines.append(f"- 取消は {result.get('fetched_at', '')} 時点まで反映")
+    else:
+        lines.append(f"- 取消の反映は未確認（取り込み {result.get('fetched_at', '')}）")
     if result.get("scratches_not_found"):
         lines.append(f"- 出馬表の馬に当たらなかった取消・除外: {result['scratches_not_found']}")
     lines.append("")
@@ -211,13 +214,17 @@ def active_model(root: Path = None, default: dict | None = None) -> dict:
 
 def adopt(root: Path, model_id: str, reason: str, force: bool = False) -> None:
     """model_id を採用する。history.jsonl に1行足し、active.json を書き換える。
-    未知の id は ValueError。note に "smoke" を含むモデルは force=True でないと拒む。"""
+    未知の id は ValueError。note に "smoke" を含むモデルは force=True でないと拒む。
+    候補（base のあるモデル）は健全性 2025 に通った記録（sanity_2025.ok が True）が無ければ、force でも拒む
+    （作成の途中で落ちた・検査の前に止まった候補を採用しない）。"""
     root = Path(root)
     m = load_model(root, model_id)
     if "smoke" in str(m.get("note") or "") and not force:
         raise ValueError(f"モデル {model_id!r} は smoke 用（note に smoke）。採用するなら force=True / --force")
     if m.get("status") == "sanity_failed":
         raise ValueError(f"モデル {model_id!r} は健全性 2025 に失敗した候補。採用できない")
+    if m.get("base") is not None and (m.get("sanity_2025") or {}).get("ok") is not True:
+        raise ValueError(f"モデル {model_id!r} は健全性 2025 を通った記録が無い候補。採用できない")
     prev = _active_id(root)
     at = _now()
     hist = root / "history.jsonl"

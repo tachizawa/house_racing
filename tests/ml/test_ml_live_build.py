@@ -87,7 +87,8 @@ def _build(root: Path, name: str, **meta):
     d = root / name
     d.mkdir(parents=True)
     base = {"status": "complete", "date": "2026-12-13", "dedupe": True, "pinned": False,
-            "scratches_fetched": True, "fetched_at": "2026-12-12T20:00:00+09:00"}
+            "scratches_fetched": True, "race_fetched_at": "2026-12-12T19:50:00+09:00",
+            "fetched_at": "2026-12-12T20:00:00+09:00"}
     (d / "build.json").write_text(json.dumps({**base, **meta}), encoding="utf-8")
     return d
 
@@ -100,15 +101,22 @@ def test_find_reusable_rules(tmp_path):
     _build(tmp_path, "20261212T080000Z", dedupe=False)
     _build(tmp_path, "20261212T070000Z", pinned=True)
     _build(tmp_path, "20261212T060000Z", scratches_fetched=False)
-    _build(tmp_path, "20261212T050000Z", fetched_at="2026-12-12T17:59:00+09:00")   # 前日 18:00 より前
+    _build(tmp_path, "20261212T050000Z", race_fetched_at="2026-12-12T17:59:00+09:00")   # 前日 18:00 より前
+    # 取消を取った時刻（fetched_at）が 18:00 より後でも、出馬表を取り始めたのが前なら使わない
+    _build(tmp_path, "20261212T040000Z", race_fetched_at="2026-12-12T17:55:00+09:00",
+           fetched_at="2026-12-13T08:00:00+09:00")
+    noracetime = _build(tmp_path, "20261212T030000Z", fetched_at="2026-12-13T08:00:00+09:00")
+    (noracetime / "build.json").write_text(json.dumps(
+        {k: v for k, v in json.loads((noracetime / "build.json").read_text(encoding="utf-8")).items()
+         if k != "race_fetched_at"}), encoding="utf-8")                          # race_fetched_at の無い古い build
     assert LB.find_reusable(tmp_path, day, True) == ok
-    newer = _build(tmp_path, "20261212T120000Z", fetched_at="2026-12-13T07:00:00+09:00")
+    newer = _build(tmp_path, "20261212T120000Z", race_fetched_at="2026-12-13T07:00:00+09:00")
     assert LB.find_reusable(tmp_path, day, True) == newer
     assert LB.find_reusable(tmp_path, day, False) == tmp_path / "20261212T080000Z"
     assert LB.find_reusable(tmp_path / "none", day, True) is None
     # 18:00 ちょうどは「より後」ではない
     only = tmp_path / "x"
-    _build(only, "20261212T130000Z", fetched_at="2026-12-12T18:00:00+09:00")
+    _build(only, "20261212T130000Z", race_fetched_at="2026-12-12T18:00:00+09:00")
     assert LB.find_reusable(only, day, True) is None
 
 
@@ -210,7 +218,14 @@ def test_scratches_fetch_failure_continues_with_flag(tmp_path, monkeypatch):
     assert "RuntimeError" in b.meta["scratches_error"] and "応答しない" in b.meta["scratches_error"]
     assert b.meta["scratches_count"] == 0 and b.meta["scratches_unmatched"] == []
     assert _read(dst / "race_horses.csv")[1][3] == "0"              # 取消は書かない
+    # 取消を取れなかったことだけが理由で再利用されないことを、完成した build.json を書いて確かめる
+    b.meta.update(status="complete", race_fetched_at="2026-12-13T07:00:00+09:00")
+    b.save()
+    assert json.loads((b.dir / "build.json").read_text(encoding="utf-8"))["scratches_fetched"] is False
     assert LB.find_reusable(tmp_path, date(2026, 12, 13), True) is None
+    b.meta["scratches_fetched"] = True                                 # 対照: 取れていれば再利用される
+    b.save()
+    assert LB.find_reusable(tmp_path, date(2026, 12, 13), True) == b.dir
 
 
 def test_pinned_build_json_has_explicit_null_scratches(tmp_path, monkeypatch):

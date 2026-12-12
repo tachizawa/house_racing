@@ -5,6 +5,7 @@
 保存済みの予想（data/ml/live/picks/<YYYYMMDD>/latest）があり --rebuild が無ければ、それを表示するだけ。
 ただし保存の状態が ok で、モデル・T・調教の重複除去が採用中のモデルと同じときだけ（違えばやり直す）。
 --rebuild は保存済みの予想も build も使わず、取り込み（当日の取消 0B14 を含む）からやり直す。
+--build DIR は作成済みの build を使う（日付・重複除去が合わないものは拒む。--rebuild とは一緒に使えない）。
 終了コード: 0 正常（該当なし・開催なしを含む）、1 取り込みの失敗、2 検査の失敗。
 標準出力: 予想の Markdown 本文と、最後に「保存: <.json のパス>」（同じ名前の .md が隣にある）。
 """
@@ -36,6 +37,15 @@ def reuse_mismatch(saved: dict | None, model: dict, dedupe: bool) -> str | None:
     return None
 
 
+def build_mismatch(bj: dict, day: str, dedupe: bool) -> str | None:
+    """build.json が依頼の日付・重複除去と合わない理由。合えば None。"""
+    if bj.get("date") != day:
+        return f"build の日付が違う（build {bj.get('date')!r} / 依頼 {day!r}）"
+    if bool(bj.get("dedupe")) != dedupe:
+        return f"build の重複除去が違う（build {bj.get('dedupe')!r} / 今 {dedupe!r}）"
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")
@@ -50,6 +60,8 @@ def main(argv=None) -> int:
         date.fromisoformat(a.date)
     except ValueError:
         ap.error(f"--date は YYYY-MM-DD: {a.date}")
+    if a.rebuild and a.build is not None:
+        ap.error("--rebuild と --build は一緒に使えない（--rebuild は build を取り直す）")
     import nn_model
     model = LL.active_model(a.root, default=None if (a.root / "active.json").exists()
                             else nn_model.default_ftp_final_record())
@@ -77,6 +89,9 @@ def main(argv=None) -> int:
         bj = json.loads((Path(build_dir) / "build.json").read_text(encoding="utf-8"))
         if bj.get("status") != "complete":
             raise ValueError(f"build が完成していない（status={bj.get('status')}）")
+        why = build_mismatch(bj, a.date, dedupe) if a.build is not None else None   # build() は合うものを返す
+        if why:
+            raise ValueError(why)
     except Exception as e:
         print(f"取り込みの失敗: {build_dir}: {e}", file=sys.stderr)
         return 1

@@ -166,9 +166,10 @@ def reuse_threshold(day: date) -> datetime:
 
 
 def find_reusable(builds_dir: Path, day: date, dedupe: bool) -> Path | None:
-    """同じ日付・同じ dedupe の完成した build で、fetched_at が前日 18:00 より後の最新のもの。
+    """同じ日付・同じ dedupe の完成した build で、出馬表を取り始めた時刻 race_fetched_at が前日 18:00 より後の最新のもの。
 
-    ピン留め（--race-version）で作った build と、取消を取れなかった build は再利用しない。
+    ``fetched_at`` は取消（0B14）を取った時刻で、出馬表の取得より後（調教の取り込みの後）なので判定に使わない。
+    race_fetched_at の無い build・ピン留め（--race-version）で作った build・取消を取れなかった build は再利用しない。
     """
     if not builds_dir.is_dir():
         return None
@@ -180,7 +181,7 @@ def find_reusable(builds_dir: Path, day: date, dedupe: bool) -> Path | None:
             continue
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            fetched = datetime.fromisoformat(meta["fetched_at"])
+            fetched = datetime.fromisoformat(meta["race_fetched_at"])
         except (ValueError, KeyError, TypeError, OSError):
             continue
         if fetched.tzinfo is None:
@@ -354,6 +355,8 @@ class Builder:
         stages = {s["name"]: s for s in stage_commands(self.ctx)}
         ctx = self.ctx
         if not self.pinned:
+            # 出馬表の時点。取り始めの時刻なので、実際の取得はこれより後（再利用の判定には安全側）
+            self.meta["race_fetched_at"] = datetime.now(JST).isoformat(timespec="seconds")
             out = self.run(stages["fetch_race"])
             ctx["race_fetch_version"] = _find(r"version_id:\s*(\S+)", out, "race の version_id")
             ctx["race_version"] = f"{ctx['race_fetch_version']}_live"
@@ -479,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         reuse = None if (a.no_reuse or a.race_version) else find_reusable(BUILDS, day, dedupe)
         print(f"[dry-run] date={day} dedupe={dedupe} build_dir={rel(build_dir)}")
         print(f"[dry-run] reuse: {reuse if reuse else 'なし（新しく作る）'} "
-              f"（再利用の条件: fetched_at > {reuse_threshold(day).isoformat()}）")
+              f"（再利用の条件: race_fetched_at > {reuse_threshold(day).isoformat()}）")
         for s in stage_commands(ctx):
             print(f"\n== {s['name']}\n  cmd: {' '.join(s['cmd'])}")
             for k, v in s.get("env", {}).items():

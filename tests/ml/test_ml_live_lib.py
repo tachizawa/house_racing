@@ -126,9 +126,12 @@ def test_render_picks_and_notes():
                       {"umaban": "01", "bamei": "ガンマ", "qn": 0.6}]}]
     s = LL.render(_render_base(picks=pk, scratch_verified=False, races_with_result=2))
     assert "中山11R" in s and "アルファ" in s and "★★" in s
-    assert "取消は 2026-12-10 10:00".replace("12-10", "12-12") in s
+    assert "取り込み 2026-12-12 10:00" in s
     assert "取消の反映は未確認" in s and "対象外" in s
     assert "取消の反映は未確認" not in LL.render(_render_base(picks=pk))
+    # 未確認のときに「反映」とは書かない（2つの文が矛盾しないように片方だけ）
+    assert "時点まで反映" not in s
+    assert "時点まで反映" in LL.render(_render_base(picks=pk))
 
 
 # ---- モデルの採用・戻し ----
@@ -166,6 +169,19 @@ def test_adopt_unknown_and_smoke(tmp_path):
         LL.adopt(tmp_path, "sm", reason="x")
     LL.adopt(tmp_path, "sm", reason="x", force=True)
     assert LL.active_model(tmp_path)["id"] == "sm"
+
+
+def test_adopt_requires_sanity_ok_for_candidates(tmp_path):
+    LL.active_model(tmp_path, default=DEFAULT)
+    p = tmp_path / "models" / "ft1" / "model.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"id": "ft1", "note": "", "base": "ftp_final"}
+    p.write_text(__import__("json").dumps(rec), encoding="utf-8")           # 検査の前に止まった候補
+    with pytest.raises(ValueError, match="健全性"):
+        LL.adopt(tmp_path, "ft1", reason="x", force=True)
+    p.write_text(__import__("json").dumps({**rec, "sanity_2025": {"ok": True}}), encoding="utf-8")
+    LL.adopt(tmp_path, "ft1", reason="x")
+    assert LL.active_model(tmp_path)["id"] == "ft1"
 
 
 def test_rollback_without_history(tmp_path):
@@ -481,3 +497,40 @@ def test_verify_candidate_failure_fails_and_blocks_adopt(tmp_path):
     assert m["status"] == "sanity_failed" and m["sanity_2025"]["ok"] is False
     with pytest.raises(ValueError):
         LL.adopt(tmp_path, "c1", "r", force=True)
+
+
+def test_nn_picks_build_option_checks_date_and_dedupe(tmp_path, monkeypatch, capsys):
+    import json
+    calls = []
+    b = tmp_path / "given"
+    b.mkdir()
+    mod = _load_picks(monkeypatch, tmp_path, calls, build_dir=b)
+    LL.active_model(tmp_path, default={**DEFAULT, "dedupe": True})
+    args = ["--date", "2026-12-13", "--root", str(tmp_path), "--build", str(b)]
+    for meta, why in (({"date": "2026-12-06", "dedupe": True}, "日付が違う"),
+                      ({"date": "2026-12-13", "dedupe": False}, "重複除去が違う")):
+        (b / "build.json").write_text(json.dumps({"status": "complete", **meta}), encoding="utf-8")
+        assert mod.main(args) == 1
+        assert why in capsys.readouterr().err
+    assert calls == []                                   # 予測もしない
+    (b / "build.json").write_text(json.dumps({"status": "complete", "date": "2026-12-13", "dedupe": True}),
+                                  encoding="utf-8")
+    assert mod.main(args) == 0 and calls == ["predict"]  # build は作らない
+
+
+def test_nn_picks_rejects_rebuild_with_build(tmp_path, monkeypatch):
+    calls = []
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    LL.active_model(tmp_path, default=DEFAULT)
+    with pytest.raises(SystemExit) as e:
+        mod.main(["--date", "2026-12-13", "--root", str(tmp_path), "--rebuild", "--build", str(tmp_path / "b")])
+    assert e.value.code == 2 and calls == []
+
+
+def test_candidate_build_mismatch_dedupe():
+    nc = _nn_candidate()
+    assert nc.build_mismatch({"dedupe": True}, {"id": "a", "dedupe": True}) is None
+    assert nc.build_mismatch({"dedupe": False}, {"id": "a", "dedupe": False}) is None
+    assert "重複除去" in nc.build_mismatch({"dedupe": False}, {"id": "a", "dedupe": True})
+    assert "重複除去" in nc.build_mismatch({"dedupe": True}, {"id": "a", "dedupe": False})
+    assert nc.build_mismatch({"dedupe": True}, {"id": "a"}) is None     # キーが無いモデルは除く（nn_picks と同じ）

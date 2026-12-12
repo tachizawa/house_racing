@@ -122,6 +122,15 @@ def verify_candidate(live: Path, cid: str, sanity_fn) -> dict:
     return res
 
 
+def build_mismatch(bj: dict, active: dict) -> str | None:
+    """build と採用中のモデルの調教の重複除去が違う理由。同じなら None（nn_picks と同じく、キーが無いモデルは除く）。
+    違うと比較期間（重複のある 2026-11 以降を含む）の採用中モデルの入力がずれ、比べられない。"""
+    want = bool(active.get("dedupe", True))
+    if bool(bj.get("dedupe")) != want:
+        return f"build の重複除去 {bj.get('dedupe')!r} が採用中 {active.get('id')} の {want!r} と違う"
+    return None
+
+
 def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> str:
     import torch
     import run_ft
@@ -130,11 +139,19 @@ def run(build_dir: Path, holdout_weeks: int, smoke: bool, live: Path = LIVE) -> 
     if bj.get("status") != "complete":
         raise SystemExit(f"build {build_dir} は完成していない（status={bj.get('status')}）")
     active = LL.active_model(live)
+    why = build_mismatch(bj, active)
+    if why:
+        raise SystemExit(f"候補を作らない: {why}")
     drops = list(active["drops"])
     saved_tbl = L.TABLE
     saved_ft = dict(run_ft.FT)
     try:
         rows, feats, meta, prep, seq = LP._prepare(build_dir, drops)
+        # 採用中のモデルがこの表で保存どおりの点数を出すこと（比べる相手の入力がずれていないこと）
+        try:
+            LP.sanity_2025(active, rows, feats, meta, prep, seq)
+        except LP.CheckFailed as e:
+            raise SystemExit(f"候補を作らない: 採用中 {active['id']} の健全性 2025 がこの build で通らない: {e}")
         has = rows["has_result"].astype(bool)
         last_day = rows.loc[has, "race_date"].max().strftime("%Y-%m-%d")
         per = LL.candidate_periods(last_day, holdout_weeks)

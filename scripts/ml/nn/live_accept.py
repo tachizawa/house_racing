@@ -174,7 +174,8 @@ def _report(name_a, ra, psa, name_b, rb, psb, model) -> dict:
         ok &= same_set and d <= 1e-6
     oa, ob = _summ(ra, psa, model), _summ(rb, psb, model)
     common = oa.index.intersection(ob.index)
-    eh = float(np.abs(oa.loc[common, "eh_n"].to_numpy() - ob.loc[common, "eh_n"].to_numpy()).max())
+    eh = (float(np.abs(oa.loc[common, "eh_n"].to_numpy() - ob.loc[common, "eh_n"].to_numpy()).max())
+          if len(common) else float("nan"))   # 共通のレースが無い（比較できない）は不合格
     tier_same = bool((oa.loc[common, "tier"] == ob.loc[common, "tier"]).all())
     picks_same = bool(all(oa.at[r, "picks"] == ob.at[r, "picks"] for r in common))
     res.update({"races_a": len(oa), "races_b": len(ob), "same_races": set(oa.index) == set(ob.index),

@@ -116,14 +116,15 @@ def test_load_raw_keeps_corrections_older_than_a_later_versions_fromdate(tmp_pat
     assert races.attrs["dropped_before_fromdate"] == {"cutoff": "19860101", "races": 0}
 
 
-def test_live_scratched_dropped():
+@pytest.mark.parametrize("ijyo", ["1", "2", "3"])
+def test_live_scratched_dropped(ijyo):
     """出馬表（結果なし）の行でも、取消・除外（1/2/3）の馬は抜き、頭数は走る馬だけで数える。"""
     races = _races({"race_id": RID, "data_kubun": "2"})
     runners = _runners(
         {"race_id": RID, "umaban": "01", "ketto_num": "2020100001", "data_kubun": "2",
          "result_kakutei_jyuni": "", "result_ijyo_cd": "0"},
         {"race_id": RID, "umaban": "02", "ketto_num": "2020100002", "data_kubun": "2",
-         "result_kakutei_jyuni": "", "result_ijyo_cd": "1"},
+         "result_kakutei_jyuni": "", "result_ijyo_cd": ijyo},
         {"race_id": RID, "umaban": "03", "ketto_num": "2020100003", "data_kubun": "2",
          "result_kakutei_jyuni": "", "result_ijyo_cd": "0"},
     )

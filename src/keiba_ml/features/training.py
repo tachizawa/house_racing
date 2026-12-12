@@ -106,7 +106,10 @@ def load_workouts(version: str = "", *, data_dir: Path = TRAINING_DATA_DIR,
     """調教の版を読む。作り直しは数分かかるので data/ml/cache に版ごとに残す。
 
     ``dedupe=None`` は環境変数 ``KEIBA_TRAINING_DEDUPE`` に従う（``"1"`` のときだけ重複を除く。
-    **未設定は除かない** ＝ 総合モデル（CatBoost、``combined.py``・``registry.py``）はこの部品を入れる前と同じ）。
+    **未設定は除かない** ＝ 総合モデル（CatBoost、``combined.py``・``registry.py``）の調教の行はこの部品を入れる前と同じ）。
+    ただし ``training_features`` の ``known`` の as-of 修正（2026-12-12）は重複除去と関係なく全呼び出しに効く。
+    総合モデルの表を作り直すと、レースの日より後にしか調教の記録が無い馬の ``t_n_*`` が 0 から欠損に変わる
+    （未来の調教で「既知」とみなしていた漏れを直したもので、切り替えの設定は設けない）。
     ``live_build.py`` は全段の環境に ``"1"`` か ``"0"`` を明示する。
     除くときは ``make_date`` 以外の生の全列で判定し、その後で使う列に絞る。
     キャッシュの名前は除くとき ``workouts_v4_``（使う列だけで判定していた誤りの ``v3`` は読まない）、
