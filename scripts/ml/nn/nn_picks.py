@@ -4,10 +4,12 @@
 
 保存済みの予想（data/ml/live/picks/<YYYYMMDD>/latest）があり --rebuild が無ければ、それを表示するだけ。
 終了コード: 0 正常（該当なし・開催なしを含む）、1 取り込みの失敗、2 検査の失敗。
+保存済みの予想の状態が ok でなければ（出馬表未確定・開催なし）再利用せずやり直す。
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -32,10 +34,12 @@ def main(argv=None) -> int:
     except ValueError:
         ap.error(f"--date は YYYY-MM-DD: {a.date}")
     if not a.rebuild:
-        md = LL.latest_markdown(a.root / "picks", a.date)
-        if md is not None:
-            print(md)
+        saved = LL.load_latest(a.root / "picks", a.date)
+        if saved is not None and saved.get("status") == "ok":
+            print(LL.latest_markdown(a.root / "picks", a.date))
             return 0
+        if saved is not None:
+            print(f"保存済みの予想の状態が {saved.get('status')!r} なので、取り込みと予測をやり直す")
     import live_predict as LP
     import nn_model
     model = LL.active_model(a.root, default=None if (a.root / "active.json").exists()
@@ -48,6 +52,13 @@ def main(argv=None) -> int:
             build_dir = live_build.build(a.date, dedupe=False if a.no_dedupe else bool(model.get('dedupe', True)))
     except Exception as e:   # BuildError など
         print(f"取り込みの失敗: {e}", file=sys.stderr)
+        return 1
+    try:
+        bj = json.loads((Path(build_dir) / "build.json").read_text(encoding="utf-8"))
+        if bj.get("status") != "complete":
+            raise ValueError(f"build が完成していない（status={bj.get('status')}）")
+    except Exception as e:
+        print(f"取り込みの失敗: {build_dir}: {e}", file=sys.stderr)
         return 1
     try:
         res = LP.predict_day(build_dir, a.date, model)

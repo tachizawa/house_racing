@@ -206,3 +206,72 @@ def test_rebuild_keeps_old(tmp_path):
     LL.save(tmp_path, _result("2026-12-13", "20261213T000000Z"))
     assert len(list((tmp_path / "20261213").glob("*.json"))) == 2
     assert LL.load_latest(tmp_path, "2026-12-13")["created_at"] == "20261213T000000Z"
+
+
+# ---- nn_picks の再利用の判定（data/ は読まない）----
+def _load_picks(monkeypatch, tmp_path, calls, build_dir=None, check_fail=False):
+    import json
+    import types
+    bdir = build_dir or tmp_path / "b"
+    bdir.mkdir(exist_ok=True)
+    if not (bdir / "build.json").exists():
+        (bdir / "build.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
+
+    class CheckFailed(RuntimeError):
+        pass
+
+    def predict_day(b, day, model):
+        calls.append("predict")
+        if check_fail:
+            raise CheckFailed("x")
+        return _result(day, "20261214T000000Z")
+
+    lp = types.SimpleNamespace(predict_day=predict_day, CheckFailed=CheckFailed)
+    lb = types.SimpleNamespace(build=lambda day, dedupe=True: (calls.append("build"), bdir)[1])
+    nm = types.SimpleNamespace(default_ftp_final_record=lambda: {"id": "ftp_final"})
+    monkeypatch.setitem(sys.modules, "live_predict", lp)
+    monkeypatch.setitem(sys.modules, "live_build", lb)
+    monkeypatch.setitem(sys.modules, "nn_model", nm)
+    spec = importlib.util.spec_from_file_location("nn_picks", _DIR / "nn_picks.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _prep_root(tmp_path, status):
+    LL.active_model(tmp_path, default=DEFAULT)
+    r = _result("2026-12-13", "20261212T120000Z")
+    r["status"] = status
+    LL.save(tmp_path / "picks", r)
+
+
+def test_nn_picks_reuses_ok(tmp_path, monkeypatch):
+    calls = []
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    _prep_root(tmp_path, "ok")
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 0
+    assert calls == []
+
+
+@pytest.mark.parametrize("status", ["not_final", "no_races"])
+def test_nn_picks_rebuilds_when_not_ok(tmp_path, monkeypatch, capsys, status):
+    calls = []
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    _prep_root(tmp_path, status)
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 0
+    assert calls == ["build", "predict"]
+    assert "やり直す" in capsys.readouterr().out
+    assert len(list((tmp_path / "picks" / "20261213").glob("*.json"))) == 2
+    assert LL.load_latest(tmp_path / "picks", "2026-12-13")["created_at"] == "20261214T000000Z"
+
+
+def test_nn_picks_exit_codes(tmp_path, monkeypatch):
+    LL.active_model(tmp_path, default=DEFAULT)
+    calls = []
+    bad = tmp_path / "nobuild"
+    bad.mkdir()
+    mod = _load_picks(monkeypatch, tmp_path, calls)
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path), "--build", str(bad)]) == 1
+    assert "predict" not in calls
+    mod = _load_picks(monkeypatch, tmp_path, calls, check_fail=True)
+    assert mod.main(["--date", "2026-12-13", "--root", str(tmp_path)]) == 2
