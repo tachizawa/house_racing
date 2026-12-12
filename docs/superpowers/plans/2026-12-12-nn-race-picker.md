@@ -95,8 +95,9 @@ Expected: `data/ml/live/probe/versions/<id>/` ができる。`data/_40y` は変�
 - Produces:
   - `normalize_workouts(slope, wood, *, dedupe: bool = True) -> pd.DataFrame`
   - `load_workouts(version="", *, data_dir=..., cache_dir=None, dedupe: bool | None = None)`
-    - `dedupe=None` のときは環境変数 `KEIBA_TRAINING_DEDUPE` を読む。`"0"` なら除かない。既定は除く。
-    - キャッシュの名前: 除くときは `workouts_v3_<version>.parquet`、除かないときは今の `workouts_v2_<version>.parquet`。既存のキャッシュはそのまま、除かない方として使える。
+    - `dedupe=None` のときは環境変数 `KEIBA_TRAINING_DEDUPE` を読む。`"1"` のときだけ除き、未設定または `"0"` なら除かない
+      （2026-12-12 の最終レビューで改訂。当初の「既定は除く」は CatBoost の経路を変えるので誤り）。
+    - キャッシュの名前: 除くときは `workouts_v4_<version>.parquet`（判定を生の全列に直した版。使う列だけで判定していた `v3` は読まない）、除かないときは今の `workouts_v2_<version>.parquet`。既存のキャッシュはそのまま、除かない方として使える。
 - 呼び出し元: `combined` の特徴量（`features/training.py` 内の `load_workouts` の呼び出し）は変えない。環境変数で切り替える。
 
 - [ ] **Step 1: 失敗するテストを書く**
@@ -224,9 +225,9 @@ def test_preday_drop_matches_ps1():
 
 def test_target_mask_mixed_day():
     rows = _rows([("R1", "2026-12-13", True), ("R2", "2026-12-13", False), ("R3", "2026-12-14", False)])
-    m, info = LL.target_mask(rows, "2026-12-13")
+    m, info = LL.target_mask(rows, "2026-12-13", races_on_day=2)
     assert set(rows.loc[m, "race_id"]) == {"R2"}
-    assert info == {"races_total": 2, "races_target": 1, "races_with_result": 1}
+    assert info == {"races_total": 2, "races_target": 1, "races_with_result": 1, "races_not_final": 0}
 
 def test_target_mask_not_final():
     rows = _rows([("R2", "2026-12-13", False)])
@@ -440,7 +441,8 @@ def test_adopt_and_rollback(tmp_path):
 
 Expected:
 - 健全性は |差| 0。
-- 2026-12-06 の全レースで、`eh_n` の差が最大 1e-6 以下。
+- 2026-12-06 の全レースで、`eh_n` の差の最大を記録する（参照の `nn_fwd` は GPU 由来なので合否には使わない。
+  実行結果は最大 9.8e-6 で、当初の目安 1e-6 は未達。spec §7 の受け入れ2）。
 - 選ばれるレースと上位3頭が完全に一致する。
 
 注意: 2026-12-06 は結果のある日なので、`target_mask` の代わりに `all_done_mask` で全レースを比べる。
@@ -519,7 +521,7 @@ Run: `.venv\Scripts\python.exe scripts/ml/nn/nn_candidate.py --build <Task 8 の
 
 Expected:
 - `report.md` と `model.json` ができる。
-- `nn_model.py adopt <id> --reason smoke` → `show` で候補になる。
+- `nn_model.py adopt <id> --reason smoke --force` → `show` で候補になる（smoke の候補は `--force` が要る。Task 7 の `adopt` に `force: bool = False`）。
 - `rollback` で `ftp_final` に戻る。
 - smoke の候補は `model.json` の `note` に "smoke" と書き、`adopt` は `--force` が無ければ拒む。
 

@@ -1,6 +1,7 @@
 # 受け入れ検査（2026-12-12）— 日付指定の予想ツール
 
-対象: `live_build.py` → `live_predict.py` → `nn_picks.py`、モデル `ftp_final`（重複除去なし）。
+対象: `live_build.py` → `live_predict.py` → `nn_picks.py`、モデル `ftp_final`（検査 1・3 の時点は重複除去なし。
+末尾の「2026-12-12 追記」で `ftp_final` の `dedupe` を true（重複除去あり）に変えた）。
 補助: `scripts/ml/nn/live_accept.py`（`blank` / `vs-fwd` / `compare`）。
 
 ## 検査 1: 12-06 を前向きの検証の保存済み予測と比べる — 構造は合格、数値は GPU/CPU の揺れ
