@@ -1,0 +1,131 @@
+"""scripts/ml/nn/live_lib.py の純粋な関数。data/ は読まない。"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("torch")   # select_rule → nnlib が torch を読む
+
+ROOT = Path(__file__).resolve().parents[2]
+_DIR = ROOT / "scripts/ml/nn"
+sys.path.insert(0, str(_DIR))
+_spec = importlib.util.spec_from_file_location("live_lib", _DIR / "live_lib.py")
+LL = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(LL)
+
+
+def _rows(spec):
+    """spec: (race_id, date, has_result) を1レース2頭で。"""
+    recs = []
+    for rid, d, hr in spec:
+        for u in ("01", "02"):
+            recs.append({"race_id": rid, "race_date": pd.Timestamp(d), "umaban": u, "has_result": hr})
+    return pd.DataFrame(recs)
+
+
+def _render_base(**kw):
+    base = {"status": "ok", "date": "2026-12-13", "created_at": "x", "fetched_at": "2026-12-12 10:00",
+            "model_id": "m1", "t_main": 1.78, "t_sub": 2.1, "versions": {"race": "v1"}, "sanity": {},
+            "races_total": 3, "races_target": 3, "races_with_result": 0, "races_not_final": 0,
+            "scratch_verified": True, "scratches_count": 0, "picks": []}
+    base.update(kw)
+    return base
+
+
+def test_preday_drop_matches_ps1():
+    ps1 = (ROOT / "scripts/ml/nn/wf_chain_preday.ps1").read_text(encoding="utf-8")
+    assert all(p in ps1 for p in LL.PREDAY_DROP) and len(LL.PREDAY_DROP) > 0
+    drop = [l for l in ps1.splitlines() if l.startswith("$drop")][0].split('"')[1].split(",")
+    assert drop == LL.PREDAY_DROP
+
+
+def test_target_mask_mixed_day():
+    rows = _rows([("R1", "2026-12-13", True), ("R2", "2026-12-13", False), ("R3", "2026-12-14", False)])
+    m, info = LL.target_mask(rows, "2026-12-13")
+    assert set(rows.loc[m, "race_id"]) == {"R2"}
+    assert info == {"races_total": 2, "races_target": 1, "races_with_result": 1, "races_not_final": 0}
+
+
+def test_target_mask_not_final():
+    rows = _rows([("R2", "2026-12-13", False)])
+    m, info = LL.target_mask(rows, "2026-12-13", races_on_day=3)
+    assert info["races_not_final"] == 2 and info["races_target"] == 1 and m.sum() == 2
+
+
+def test_all_done_mask():
+    rows = _rows([("R1", "2026-12-13", True), ("R2", "2026-12-13", True), ("R3", "2026-12-14", False)])
+    assert set(rows.loc[LL.all_done_mask(rows, "2026-12-13"), "race_id"]) == {"R1", "R2"}
+    rows2 = _rows([("R1", "2026-12-13", True), ("R2", "2026-12-13", False)])
+    assert not LL.all_done_mask(rows2, "2026-12-13").any()
+
+
+def test_suspicious_missing():
+    feats = pd.DataFrame({"a": [np.nan, np.nan, 1.0, 2.0], "b": [np.nan, np.nan, np.nan, np.nan]})
+    tgt = np.array([True, True, False, False]); ref = ~tgt
+    assert LL.suspicious_missing(feats, tgt, ref, ["a", "b"]) == ["a"]
+
+
+def test_match_rate_threshold():
+    ref = pd.Series([2.0, 1.9, 1.5, 1.0]); cand = pd.Series([3.0, 2.5, 2.4, 0.1])
+    assert LL.match_rate_threshold(ref, 1.8, cand) == 2.5    # ref で2件 → cand の2番目
+
+
+def test_match_rate_threshold_ties_and_empty():
+    cand = pd.Series([3.0, 2.5, 2.5, 0.1])
+    # 2件目の値 2.5 は3件目と同値: 閾値 2.5 なら組ごと（3件）選ぶ
+    t = LL.match_rate_threshold(pd.Series([2.0, 1.9, 1.0]), 1.8, cand)
+    assert t == 2.5 and (cand >= t).sum() == 3
+    assert LL.match_rate_threshold(pd.Series([1.0]), 1.8, cand) == float("inf")
+
+
+def _scored(ps_vals):
+    """ps_vals: {race: [score,...]} → rows と ps（種1本）。"""
+    recs, sc = [], []
+    for rid, vals in ps_vals.items():
+        for i, v in enumerate(vals, 1):
+            recs.append({"race_id": rid, "race_date": pd.Timestamp("2026-12-13"),
+                         "umaban": f"{i:02d}", "target_top3": 0})
+            sc.append(v)
+    rows = pd.DataFrame(recs)
+    return rows, [pd.Series(sc, index=rows.index)]
+
+
+def test_pick_races_tiers():
+    # 点数差が大きいレースほど上位3頭に確率が集まり eh_n が大きい
+    rows, ps = _scored({"A": [6, 6, 6, -6, -6, -6, -6, -6], "B": [1, 1, 1, 0, 0, 0, 0, 0],
+                        "C": [0, 0, 0, 0, 0, 0, 0, 0]})
+    out = LL.pick_races(ps, rows, t_main=1.5, t_sub=2.5, rank_by="z")
+    eh = out["eh_n"]
+    assert eh["A"] > 2.5 > eh["B"] >= 1.5 > eh["C"]
+    assert out["tier"].to_dict() == {"A": "★★", "B": "★", "C": ""}
+    assert all(len(p) == 3 for p in out["picks_qn"])
+    assert np.isclose([sum(p) for p in out["picks_qn"]], eh.to_numpy()).all()
+
+
+def test_render_not_final():
+    assert "出馬表が未確定" in LL.render(_render_base(status="not_final"))
+
+
+def test_render_no_picks():
+    assert "該当なし" in LL.render(_render_base())
+
+
+def test_render_no_races():
+    assert "開催なし" in LL.render(_render_base(status="no_races"))
+
+
+def test_render_picks_and_notes():
+    pk = [{"race_id": "R", "jyo": "06", "race_num": 11, "race_name": "テスト杯", "kyori_m": 1600,
+           "track_kind": "芝", "field_size": 16, "eh_n": 2.3, "tier": "★★",
+           "horses": [{"umaban": "03", "bamei": "アルファ", "qn": 0.9}, {"umaban": "07", "bamei": "ベータ", "qn": 0.8},
+                      {"umaban": "01", "bamei": "ガンマ", "qn": 0.6}]}]
+    s = LL.render(_render_base(picks=pk, scratch_verified=False, races_with_result=2))
+    assert "中山11R" in s and "アルファ" in s and "★★" in s
+    assert "取消は 2026-12-10 10:00".replace("12-10", "12-12") in s
+    assert "取消の反映は未確認" in s and "対象外" in s
+    assert "取消の反映は未確認" not in LL.render(_render_base(picks=pk))
