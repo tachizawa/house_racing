@@ -79,3 +79,31 @@ def test_make_blank_version_manifest(tmp_path):
     for e in m["files"][:2]:
         assert e["sha256"] == hashlib.sha256((dst / e["name"]).read_bytes()).hexdigest()
     assert json.loads((src / "manifest.json").read_text(encoding="utf-8"))["version_id"] == "S"
+
+
+def _report_case(monkeypatch, eh_b, picks_b="01-02-03"):
+    import pandas as pd
+    summ = {"a": pd.DataFrame({"eh_n": [2.0], "tier": ["★"], "picks": ["01-02-03"]}, index=["R1"]),
+            "b": pd.DataFrame({"eh_n": [eh_b], "tier": ["★"], "picks": [picks_b]}, index=["R1"])}
+    monkeypatch.setattr(LA, "_summ", lambda rows, ps, model: summ[rows])
+    monkeypatch.setattr(LA, "_keyed", lambda rows, ps: [pd.Series([0.5], index=["R1_01"]) if rows == "a"
+                                                          else pd.Series([0.5 + (eh_b - 2.0)], index=["R1_01"])])
+    return {"seeds": [0], "t_main": 1.8, "t_sub": 2.0}
+
+
+def test_report_numeric_gate(monkeypatch):
+    model = _report_case(monkeypatch, 2.0 + 1e-5)
+    assert LA._report("a", "a", None, "b", "b", None, model)["pass"] is False                 # CPU 同士は数値も見る
+    r = LA._report("a", "a", None, "b", "b", None, model, numeric_gate=False)
+    assert r["pass"] is True and r["eh_n_max_abs_diff"] > 1e-6                               # vs-fwd は記録だけ
+    model = _report_case(monkeypatch, 2.0 + 1e-5, picks_b="01-02-04")
+    assert LA._report("a", "a", None, "b", "b", None, model, numeric_gate=False)["pass"] is False   # 上位3頭は合否
+
+
+def test_report_no_common_races_fails(monkeypatch):
+    import pandas as pd
+    monkeypatch.setattr(LA, "_summ", lambda rows, ps, model: pd.DataFrame(
+        {"eh_n": [2.0], "tier": [""], "picks": ["x"]}, index=["R1" if rows == "a" else "R2"]))
+    monkeypatch.setattr(LA, "_keyed", lambda rows, ps: [pd.Series(dtype=float)])
+    r = LA._report("a", "a", None, "b", "b", None, {"seeds": [0], "t_main": 1.8, "t_sub": 2.0}, numeric_gate=False)
+    assert r["pass"] is False                                                                 # 落ちずに不合格
