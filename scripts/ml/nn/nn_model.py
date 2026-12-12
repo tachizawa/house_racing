@@ -22,6 +22,7 @@ def default_ftp_final_record() -> dict:
         "weights": {str(k): f"data/ml/explore/nn/runs/ftp_final/seed{k}_global.pt" for k in (0, 1, 2)},
         "ref_2025": {str(k): f"data/ml/live/models/ftp_final/ref2025_seed{k}.parquet" for k in (0, 1, 2)},
         "drops": list(LL.PREDAY_DROP),
+        "dedupe": False,   # 学習した表は調教の重複を除いていない。除くと 2025 の健全性が 0 にならない
         "t_main": SR.saved_rule("wfp")["T"],
         "t_sub": SR.thresholds("wfp")[2.10],
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

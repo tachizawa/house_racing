@@ -236,3 +236,37 @@ def rollback(root: Path) -> str:
         raise ValueError("戻り先のモデルが履歴に無い")
     adopt(root, prev, reason="rollback", force=True)
     return prev
+
+
+# ---- 予想の保存と再利用 (Task 6) ----
+def _day_dir(root: Path, day: str) -> Path:
+    return Path(root) / day.replace("-", "")
+
+
+def save(root: Path, result: dict) -> Path:
+    """root/<YYYYMMDD>/<created_at>.json と .md を書き、latest（ファイル名の基）を更新する。古いものは残す。
+    書いた .json のパスを返す。"""
+    d = _day_dir(root, result["date"])
+    stem = result["created_at"]
+    _write_json(d / f"{stem}.json", result)
+    _atomic_write(d / f"{stem}.md", render(result))
+    _atomic_write(d / "latest", stem)
+    return d / f"{stem}.json"
+
+
+def load_latest(root: Path, day: str) -> dict | None:
+    d = _day_dir(root, day)
+    p = d / "latest"
+    if not p.exists():
+        return None
+    j = d / f"{p.read_text(encoding='utf-8').strip()}.json"
+    return _json.loads(j.read_text(encoding="utf-8")) if j.exists() else None
+
+
+def latest_markdown(root: Path, day: str) -> str | None:
+    d = _day_dir(root, day)
+    p = d / "latest"
+    if not p.exists():
+        return None
+    m = d / f"{p.read_text(encoding='utf-8').strip()}.md"
+    return m.read_text(encoding="utf-8") if m.exists() else None

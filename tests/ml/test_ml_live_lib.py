@@ -172,3 +172,37 @@ def test_rollback_without_history(tmp_path):
     LL.active_model(tmp_path, default=DEFAULT)
     with pytest.raises(ValueError):
         LL.rollback(tmp_path)
+
+
+def _load_lp():
+    spec = importlib.util.spec_from_file_location("live_predict", _DIR / "live_predict.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _result(day, created):
+    return {"status": "ok", "date": day, "created_at": created, "fetched_at": "x", "model_id": "ftp_final",
+            "t_main": 1.79, "t_sub": 1.96, "versions": {}, "races_total": 0, "races_target": 0,
+            "races_with_result": 0, "picks": []}
+
+
+def test_no_races_day():
+    LP = _load_lp()
+    res = LP.result_for_empty_day("2026-12-15", model={"id": "ftp_final", "t_main": 1.79, "t_sub": 1.96},
+                                  fetched_at="2026-12-14T12:00:00+09:00")
+    assert res["status"] == "no_races" and "開催なし" in LL.render(res)
+
+
+def test_reuse_saved_picks(tmp_path):
+    LL.save(tmp_path, _result("2026-12-13", "20261212T120000Z"))
+    assert LL.load_latest(tmp_path, "2026-12-13")["created_at"] == "20261212T120000Z"
+    assert LL.load_latest(tmp_path, "2026-12-14") is None
+    assert "2026-12-13" in LL.latest_markdown(tmp_path, "2026-12-13")
+
+
+def test_rebuild_keeps_old(tmp_path):
+    LL.save(tmp_path, _result("2026-12-13", "20261212T120000Z"))
+    LL.save(tmp_path, _result("2026-12-13", "20261213T000000Z"))
+    assert len(list((tmp_path / "20261213").glob("*.json"))) == 2
+    assert LL.load_latest(tmp_path, "2026-12-13")["created_at"] == "20261213T000000Z"
